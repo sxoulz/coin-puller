@@ -18,7 +18,7 @@ local file: string? = nil
 local block = assert(source:match("%-%- HISTORY START(.-)%-%- HISTORY END"))
 local function open()
 	return luau.load(
-		"local roundOn, stats = false, { coins = 0, seconds = 0, losses = 0, dropped = 0, rivalSeconds = 0 }\n"
+		"type Report = any\nlocal roundOn, stats = false, { coins = 0, seconds = 0, losses = 0, dropped = 0, rivalSeconds = 0 }\n"
 			.. block
 			.. "\nreturn remember, overview, overall, function(name) mapName = name end, history, longTerm",
 		{
@@ -28,6 +28,7 @@ local function open()
 					return { 1, 2, 3 }
 				end },
 				diskEnabled = true,
+				dashboard = { on = false },
 				speed = 22,
 				under = true,
 				avoidRivals = true,

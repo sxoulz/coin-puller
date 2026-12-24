@@ -23,7 +23,7 @@ Drag anywhere on the bar outside the buttons. **Start** and **Pause** work witho
 
 Recording starts when the script loads and continues across rounds. After a few rounds, go to **Menu → Logs → Save full log to a file**. Attach the resulting `CoinPuller-session-<timestamp>.json` from your executor's workspace. Saving again updates the same file for this session. **Copy log** copies a short text version that fits in one message: totals, each map's average and what happened to every target in the newest rounds. These buttons appear only when the corresponding function is available. If WindUI fails, `getgenv().CoinPullerLog()` returns the JSON string.
 
-The full log is also saved after every round to `CoinPuller-latest-<user id>.json`, which is overwritten each time. The log stays local. Nothing is uploaded automatically. Export before reloading or leaving. The recording holds the latest 16,000 events in memory. The Logs tab and `droppedEvents` show whether the beginning was trimmed.
+The full log is also saved after every round to `CoinPuller-latest-<user id>.json`, which is overwritten each time. The log stays local and is never uploaded. Export before reloading or leaving. The recording holds the latest 16,000 events in memory. The Logs tab and `droppedEvents` show whether the beginning was trimmed.
 
 - Each event has a round number and elapsed milliseconds. Coin numbers are local to the session. The recorder includes in-game positions, timing and farm settings. It omits player names, account IDs and chat.
 - Plans record target choice, route reason, alternatives scored, rival arrival estimates and planning time. Nearby skips record the reason when it changes. Target changes include distance, direction and time spent on the previous target.
@@ -76,6 +76,10 @@ getgenv().CoinPullerConfig = {
     KeepTokens = 0,
 }
 ```
+
+## Dashboard (optional)
+
+Off unless you set it up. With a `CoinPuller-dashboard.json` file containing `url` and `key` in your executor's workspace, the script sends its status, finished rounds, tier purchases and disconnects to that address. It never sends your name, user ID or server. Accounts are only numbered. If the address can't be reached, collecting carries on and rounds are sent later.
 
 ## Tests
 

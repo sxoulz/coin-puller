@@ -67,6 +67,7 @@ end]],
 			log = { emit = function() end },
 			finalBought = "",
 			savePrefs = function() end,
+			dashboard = { on = false, event = function() end },
 			require = function(module)
 				return if module == storage.Modules.ProfileData then profiles else info
 			end,

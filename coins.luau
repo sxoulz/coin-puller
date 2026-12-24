@@ -384,7 +384,17 @@ local bagVersion = 0
 
 -- Round counters use reported bag changes, never local touch attempts.
 local function newStats()
-	return { coins = 0, seconds = 0, losses = 0, dropped = 0, rivalSeconds = 0 }
+	local pickups: { number } = {} -- collecting time at each coin
+	return {
+		coins = 0,
+		seconds = 0,
+		losses = 0,
+		dropped = 0,
+		rivalSeconds = 0,
+		pickups = pickups,
+		earlyHits = 0,
+		earlyMisses = 0,
+	}
 end
 local stats = newStats()
 local previousRound: typeof(stats)? = nil
@@ -408,6 +418,98 @@ local function summary(round: typeof(stats)): string
 end
 
 -- Finished rounds are kept across sessions, so speed and settings can be compared over time.
+-- DASHBOARD START
+-- Optional and off by default. Only runs when this file exists in the executor's workspace:
+-- CoinPuller-dashboard.json with { "url": "https://...", "key": "..." }.
+-- Sends results and status to that address. Never the player's name, user ID or server.
+type Report = { [string]: any } -- becomes JSON
+local dashboard = {
+	on = false,
+	status = "Not connected",
+	pass = nil :: Report?, -- event tier and tokens
+	waiting = {} :: { Report }, -- rounds that couldn't be sent yet
+	closed = false,
+}
+do
+	local file = "CoinPuller-dashboard.json"
+	local slots = "CoinPuller-dashboard-accounts.json"
+	local send = env.request or env.http_request or (type(env.syn) == "table" and env.syn.request)
+	local url, key, slot = "", "", 1
+	local function load(name: string): any
+		local ok, data = pcall(function(): any
+			return if env.isfile(name) then http:JSONDecode(env.readfile(name)) else nil
+		end)
+		return if ok and type(data) == "table" then data else nil
+	end
+	if diskEnabled and type(env.isfile) == "function" and type(send) == "function" then
+		local found = load(file)
+		if found and type(found.url) == "string" and type(found.key) == "string" and found.url:sub(1, 8) == "https://" then
+			url, key = found.url:gsub("/+$", "") .. "/api/ingest", found.key
+			-- Accounts are only numbered. The list that says which is which stays on this device.
+			local known = load(slots) or {}
+			local id = tostring(player.UserId)
+			if type(known[id]) ~= "number" then
+				local highest = 0
+				for _, value in known do
+					highest = math.max(highest, tonumber(value) or 0)
+				end
+				known[id] = highest + 1
+				pcall(function()
+					env.writefile(slots, http:JSONEncode(known))
+				end)
+			end
+			slot = known[id]
+			dashboard.on = true
+			dashboard.status = "Connecting"
+		end
+	end
+	-- Yields. Returns whether the dashboard accepted it.
+	function dashboard.post(body: Report): boolean
+		if not dashboard.on then
+			return false
+		end
+		body.slot = slot
+		local ok, response = pcall(function(): any
+			return send({
+				Url = url,
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json", Authorization = "Bearer " .. key },
+				Body = http:JSONEncode(body),
+			})
+		end)
+		local code = if ok and type(response) == "table" then tonumber(response.StatusCode) or 0 else 0
+		if code == 401 then
+			dashboard.on = false
+			dashboard.status = "Wrong key"
+		else
+			dashboard.status = if code == 200 then "Connected" else "Can't reach it, trying again"
+		end
+		return code == 200
+	end
+	function dashboard.event(event: Report)
+		if dashboard.on then
+			task.spawn(dashboard.post, { events = { event } })
+		end
+	end
+	function dashboard.flush()
+		local batch = dashboard.waiting
+		if #batch == 0 then
+			return
+		end
+		dashboard.waiting = {}
+		if not dashboard.post({ rounds = batch, fresh = #batch == 1 }) then
+			for _, item in dashboard.waiting do
+				table.insert(batch, item)
+			end
+			while #batch > 50 do
+				table.remove(batch, 1)
+			end
+			dashboard.waiting = batch
+		end
+	end
+end
+-- DASHBOARD END
+
 -- HISTORY START
 type Result = {
 	at: number,
@@ -424,7 +526,7 @@ type Result = {
 	version: string,
 	early: boolean?,
 }
-local VERSION = "24 Dec d"
+local VERSION = "24 Dec e"
 local MAX_RESULTS = 500
 local historyFile = `CoinPuller-history-{player.UserId}.json`
 local history: { Result } = {}
@@ -445,11 +547,11 @@ if canStore then
 		end
 	end
 end
-local function remember(round: typeof(stats))
+local function remember(round: typeof(stats), extra: Report?)
 	if round.seconds < 10 then
 		return
 	end
-	table.insert(history, {
+	local result: Result = {
 		at = os.time(),
 		map = mapName,
 		players = #Players:GetPlayers(),
@@ -463,7 +565,20 @@ local function remember(round: typeof(stats))
 		against = math.round(10 * round.rivalSeconds / round.seconds) / 10,
 		version = VERSION,
 		early = earlyGrab,
-	})
+	}
+	table.insert(history, result)
+	if dashboard.on then
+		local report: Report = table.clone(result) :: any
+		report.pickups = round.pickups
+		report.earlyHits, report.earlyMisses = round.earlyHits, round.earlyMisses
+		if extra then
+			for name, value in extra do
+				report[name] = value
+			end
+		end
+		table.insert(dashboard.waiting, report)
+		task.spawn(dashboard.flush)
+	end
 	while #history > MAX_RESULTS do
 		table.remove(history, 1)
 	end
@@ -1196,7 +1311,16 @@ local function clearRound()
 	end
 	if stats.seconds > 0 or stats.coins > 0 then
 		previousRound = stats
-		remember(stats)
+		local totals = log.snapshot()
+		local size = 0
+		for _, bag in bags do
+			size += bag.max
+		end
+		remember(stats, {
+			bagMax = if size > 0 then size else nil,
+			travel = (tonumber(totals.travelMs) or 0) / 1000,
+			waiting = (tonumber(totals.waitingMs) or 0) / 1000,
+		})
 		task.delay(1, log.autosave)
 	end
 	stats = newStats()
@@ -1318,6 +1442,9 @@ onRemote("CoinCollected", function(kind, count, max)
 	log.bag(key, amount, gain, credited)
 	if credited then
 		stats.coins += gain
+		for _ = 1, math.min(gain, 20) do
+			table.insert(stats.pickups, math.round(stats.seconds * 10) / 10)
+		end
 	end
 	bagVersion += 1
 	bags[key] = { count = amount, max = tonumber(max) or 0 }
@@ -1585,6 +1712,11 @@ local function buyPass(
 				finalBought = title
 				savePrefs()
 			end
+			dashboard.event({
+				kind = if pending.tiers == 0 then "final" else "tier",
+				tier = pending.tier + pending.tiers,
+				detail = `Spent {pending.spent}, {balance} left`,
+			})
 			return prefix .. (if pending.tiers > 0 then " · Tiers unlocked" else " · Tokens spent")
 		end
 		-- Only retry when neither side moved, so a slow update can't cause a second purchase.
@@ -1672,10 +1804,19 @@ local function checkChristmas(): string
 	if not actions or not rules or type(profile) ~= "table" then
 		return "Waiting for event data"
 	end
+	local pass = rules.BattlePass
+	if dashboard.on and pass then
+		local owned = profiles.Materials and profiles.Materials.Owned
+		dashboard.pass = {
+			event = title,
+			tier = math.max(tonumber(profile.CurrentTier) or 0, boughtTier[title] or 0),
+			tiers = tonumber(pass.TotalTiers),
+			tokens = if type(owned) == "table" then tonumber(owned[rules.CurrencyName]) else nil,
+		}
+	end
 	if not running or not (autoChristmas or autoBuyTiers or autoBuyFinal) then
 		return "Off"
 	end
-	local pass = rules.BattlePass
 	local tier = math.max(tonumber(profile.CurrentTier) or 0, boughtTier[title] or 0)
 	local purchaseStatus: string? = nil
 	if autoBuyTiers or autoBuyFinal then
@@ -2036,6 +2177,7 @@ local status: Paragraph? = nil
 local rewardStatus: Paragraph? = nil
 local totalStatus: Paragraph? = nil
 local logStatus: Paragraph? = nil
+local dashboardStatus: Paragraph? = nil
 local farmToggle: Switch? = nil
 local rewardSummary = ""
 local lastState, lastBag, lastSecond = "", -1, -1
@@ -2047,6 +2189,9 @@ local function show(state: string)
 		return
 	end
 	lastState, lastBag, lastSecond = state, bagVersion, second
+	if dashboardStatus then
+		dashboardStatus:SetDesc(dashboard.status)
+	end
 	if logStatus then
 		local kept, dropped = log.count()
 		logStatus:SetTitle(
@@ -2101,6 +2246,9 @@ local function stop()
 	end
 	running = false
 	log.emit("stop", log.snapshot())
+	if dashboard.on and not dashboard.closed then
+		task.spawn(dashboard.post, { live = { state = "Stopped", stopped = true } })
+	end
 	flushPrefs()
 	release()
 	clearCharacter()
@@ -2160,6 +2308,9 @@ local function buildMenu()
 	local settings = menu:Tab({ Title = "Settings", Icon = "sliders-horizontal" })
 	local rewards = menu:Tab({ Title = "Rewards", Icon = "gift" })
 	local logs = menu:Tab({ Title = "Logs", Icon = "file-text" })
+	if dashboard.on then
+		dashboardStatus = logs:Paragraph({ Title = "Dashboard", Desc = dashboard.status })
+	end
 	logStatus = logs:Paragraph({
 		Title = "Session log",
 		Desc = "Records decisions, movement and pickups across rounds. Nothing is uploaded.",
@@ -2364,7 +2515,7 @@ local function toggleMenu()
 		log.emit("menu_error", {})
 		local partial = window
 		window, status, rewardStatus, farmToggle, logStatus = nil, nil, nil, nil, nil
-		totalStatus = nil
+		totalStatus, dashboardStatus = nil, nil
 		bar.Visible = true
 		if partial then
 			partial:Destroy()
@@ -2390,6 +2541,9 @@ task.spawn(function()
 			if not ok and not string.find(rewardSummary, christmas, 1, true) then
 				warn("Coin puller event", result)
 			end
+		elseif dashboard.on then
+			-- Only reads the tier and tokens. Nothing is claimed or bought with the switches off.
+			pcall(checkChristmas)
 		end
 		local summary = prestige .. "   ·   " .. christmas
 		if running and summary ~= rewardSummary then
@@ -2401,6 +2555,69 @@ task.spawn(function()
 		task.wait(2)
 	end
 end)
+
+-- Status for the dashboard: every 5 seconds in a round, every 20 between rounds.
+if dashboard.on then
+	local function report(): Report
+		local count, size = 0, 0
+		for _, bag in bags do
+			count += bag.count
+			size += bag.max
+		end
+		local live: Report = {
+			state = if lastState ~= "" then lastState else "Starting",
+			map = mapName,
+			inRound = roundOn and not died,
+			bag = count,
+			bagMax = size,
+			coins = stats.coins,
+			seconds = math.round(stats.seconds),
+			rivals = rivalCount,
+			players = #Players:GetPlayers(),
+			speed = speed,
+			version = VERSION,
+		}
+		local pass = dashboard.pass
+		if pass then
+			for name, value in pass do
+				live[name] = value
+			end
+		end
+		return live
+	end
+	-- Not part of the public API, so some executors may not allow it. The dashboard
+	-- still notices when updates stop.
+	pcall(function()
+		local errors = game:GetService("GuiService") :: any
+		connect(errors.ErrorMessageChanged, function()
+			local message = tostring(errors:GetErrorMessage())
+			if message ~= "" and not dashboard.closed then
+				dashboard.closed = true
+				dashboard.event({ kind = "kicked", detail = message:sub(1, 180) })
+			end
+		end)
+	end)
+	task.spawn(function()
+		-- Rounds played while the dashboard was away. It ignores the ones it already has.
+		if #history > 0 then
+			dashboard.post({ rounds = history })
+		end
+		local sent, state = 0, ""
+		while running and dashboard.on and not dashboard.closed do
+			local now = os.clock()
+			local wait = if roundOn and not died then 5 else 20
+			if now - sent >= wait or (lastState ~= state and now - sent >= 2) then
+				sent, state = now, lastState
+				if dashboard.post({ live = report() }) then
+					dashboard.flush()
+				elseif dashboard.on then
+					task.wait(20)
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
+end
 
 -- Item popups cover the screen until Claim is pressed.
 local function press(target: GuiButton)
@@ -2517,9 +2734,11 @@ local function finishEarly(root: BasePart, now: number)
 			log.early(coin, gone, now - since)
 			if gone then
 				earlyWorks += 1
+				stats.earlyHits += 1
 				earlyStreak = 0
 			else
 				earlyFails += 1
+				stats.earlyMisses += 1
 				earlyStreak += 1
 			end
 			-- Several refusals in a row: collect normally for the rest of the round.
@@ -2538,7 +2757,7 @@ local function update(step: number)
 	local root = rootOf(player)
 	if not enabled or not roundOn or died or not root or not inRound(player) then
 		resetRoute()
-		show(if not enabled then "Paused" elseif died then "Out this round" else "Waiting for round")
+		show(if not enabled then "Paused" elseif died and roundOn then "Out this round" else "Waiting for round")
 		return
 	end
 	local now = os.clock()
