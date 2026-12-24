@@ -15,10 +15,12 @@ Drag anywhere on the bar outside the buttons. **Start** and **Pause** work witho
 - **Coins** come from increases reported by the game. The first positive bag report counts as one pickup so joining mid-round doesn't credit coins already in the bag.
 - **Coins/min** divides those gains by active minutes. Time spent waiting for coins or a safe route counts. Paused time, lobby waits, death and time with a full bag do not.
 - **Estimated losses** count untouched targets that disappear or become collected while another live player is within 5 studs and closer than you. The game doesn't identify the winner, so these estimates can miss races or count an unrelated disappearance.
+- **Targets dropped** counts coins it was heading to and then left for a better one or because the murderer was close.
+- **All time** adds up every finished round of at least 10 active seconds, up to the latest 500, and compares it with your last 20. It is stored in `CoinPuller-history-<user id>.json` with the map, player count and settings. Other players can use better or worse systems and maps differ, so compare many rounds.
 
 ## Detailed session log
 
-Recording starts when the script loads and continues across rounds. After a few rounds, go to **Menu → Logs → Save session log**. Attach the resulting `CoinPuller-session-<timestamp>.json` from your executor's workspace. Saving again updates the same file for this session. **Copy session log** copies JSON instead. These buttons appear only when the corresponding function is available. If WindUI fails, `getgenv().CoinPullerLog()` returns the JSON string.
+Recording starts when the script loads and continues across rounds. After a few rounds, go to **Menu → Logs → Save full log to a file**. Attach the resulting `CoinPuller-session-<timestamp>.json` from your executor's workspace. Saving again updates the same file for this session. **Copy log** copies a short text version that fits in one message: totals, each map's average and what happened to every target in the newest rounds. These buttons appear only when the corresponding function is available. If WindUI fails, `getgenv().CoinPullerLog()` returns the JSON string.
 
 The log stays local. Nothing is uploaded automatically. Export before reloading or leaving. The recording holds the latest 16,000 events in memory. The Logs tab and `droppedEvents` show whether the beginning was trimmed.
 
@@ -36,8 +38,8 @@ Run `lune run tests/session.luau` to check the recorder and export format offlin
 - **Nearby pickups** take priority within 3.25 studs, even when a rival looks closer. The script checks after moving 1.25 studs and when a new coin appears. Bag limits, recent attempts and the murderer distance still apply.
 - **Avoid rivals** uses recent movement to estimate who will reach farther coins first. It normally keeps the current target, but can switch for a substantially closer coin within 6 studs. The planner considers up to 32 coins for its forecast.
 - **Pickup timing** allows movement toward the next safe coin after 0.1 seconds while waiting for confirmation. A pickup that remains available after another 0.5 seconds can be retried.
-- **Under the floor** glides 2.5 studs below the coins. It's off by default. Both modes temporarily disable character collisions during travel. On stopping, the script checks for clearance and tries nearby space or a previously clear position before restoring the original collision flags. Very high speeds and moving below the floor can cause kicks or position corrections.
-- **Avoid murderer** filters routes passing within 5–10 studs of a known murderer. The default is 8. This does not actively flee.
+- **Under the floor** glides 2.5 studs below the coins. It's on by default. While it waits for the next coin it stays just below the floor, and it comes back up when the bag is full, the round ends or you pause. Both modes temporarily disable character collisions during travel. On stopping, the script checks for clearance and tries nearby space or a previously clear position before restoring the original collision flags. Very high speeds and moving below the floor can cause kicks or position corrections.
+- **Avoid murderer** filters routes passing within 5–10 studs of a known murderer. For the coin it's already going to, it only checks the next 25 studs. The default is 8. This does not actively flee.
 
 ## Rewards
 
@@ -53,7 +55,7 @@ A purchase is only sent again after the previous one is settled. After three ref
 
 ## Startup settings
 
-The script saves changes and bar position in a per-player JSON file when local file access works. Otherwise it keeps preferences for the current session. Round stats stay in memory and reset on reload.
+The script saves changes and bar position in a per-player JSON file when local file access works. Otherwise it keeps preferences for the current session. Finished rounds are saved separately.
 
 Optional values above the loader override saved preferences each time you run it. Use `AutoStart = false` to start paused or `MurdererDistance = 0` to disable the distance check.
 
@@ -62,7 +64,7 @@ getgenv().CoinPullerConfig = {
     Speed = 22,
     AvoidRivals = true,
     MurdererDistance = 8,
-    Under = false,
+    Under = true,
     AutoStart = true,
     AutoBuyTiers = false,
     AutoBuyFinal = false,
@@ -72,7 +74,7 @@ getgenv().CoinPullerConfig = {
 
 ## Tests
 
-Run `lune run tests/start.luau` for the round start, `lune run tests/christmas.luau` for pass purchases and `lune run tests/session.luau` for session logs.
+Run `lune run tests/start.luau` for the round start, `lune run tests/safety.luau` for murderer checks and saved history, `lune run tests/christmas.luau` for pass purchases and `lune run tests/session.luau` for session logs.
 
 ## Planner comparison
 

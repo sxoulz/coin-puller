@@ -30,7 +30,13 @@ local make = luau.load(logger .. "\nreturn createLog", {
 			end,
 		},
 		notify = function() end,
-		stats = { seconds = 20, coins = 4, losses = 1 },
+		stats = { seconds = 20, coins = 4, losses = 1, dropped = 2 },
+		rate = function()
+			return "12.0"
+		end,
+		overall = function()
+			return "TOTALS"
+		end,
 		speed = 22,
 		enabled = true,
 		avoidRivals = true,
@@ -79,13 +85,35 @@ log.start("next")
 assert(last().round == 2 and read().current.retries == 0)
 log.save(true)
 log.save(false)
-assert(saved and copied and saved == copied)
+assert(saved and copied and copied:sub(1, 6) == "TOTALS")
+assert(copied:find("Round 1 (test) 4 coins, 12/min", 1, true) and copied:find("Round 2 (next)", 1, true))
 assert(serde.decode("json", saved).current.coinsPerMinute == 12)
 local before = log.count()
 for i = 1, 16001 do
 	log.emit("sample", { index = i })
 end
+log.save(false)
+assert(#copied < 9500, "copied log is too long to paste")
 local data = read()
 assert(#data.events == 16000 and data.droppedEvents == before + 1)
 assert(data.events[1].index == 2 and data.events[16000].index == 16001)
 print("Session exports, timing, ambiguity, retries, deduplication and retention passed")
+
+-- A long session: every target of the newest rounds, still short enough to paste.
+do
+	local long = make()
+	for round = 1, 12 do
+		long.start("RoundStart")
+		for target = 1, 45 do
+			now += 1.5
+			long.emit("target", { coin = target, studs = 30.5 })
+			long.emit("attempt", { coin = target })
+			long.emit("bag", { count = target })
+		end
+		long.emit("round_end", long.snapshot())
+	end
+	long.save(false)
+	assert(#copied < 9500, "copied log is too long to paste")
+	assert(copied:find("#45 30.5st", 1, true) and copied:find("Round 12", 1, true), "newest round is missing")
+	print(`Copied log for 12 rounds: {#copied} characters`)
+end
