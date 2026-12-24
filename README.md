@@ -83,7 +83,7 @@ getgenv().CoinPullerConfig = {
 
 Off unless you set it up. With a `CoinPuller-dashboard.json` file containing `url` and `key` in your executor's workspace, the script sends its status, finished rounds, tier purchases and disconnects to that address. It also sends the farm settings, and applies the ones in `CoinPuller-settings.json` when the launcher puts that file in the workspace. It never sends your name, user ID or server. Accounts are only numbered. If the address can't be reached, collecting carries on and rounds are sent later.
 
-A launcher can supply `CoinPullerConfig.OnServerTrouble`. It receives `fling` for a strong velocity spike with matching movement or spin, or `early_deaths` after three consecutive played rounds with deaths in the first 30 seconds. The script skips round cleanup and logs the evidence locally. The launcher decides whether to rejoin.
+A launcher can supply `CoinPullerConfig.OnServerTrouble`. It receives `fling` for a strong velocity spike with matching movement or spin, `early_deaths` after three consecutive played rounds with deaths in the first 30 seconds, `few_coins` after three rounds in a row with under 15 coins, or `no_rounds` after 5 minutes without a round to play. The script skips round cleanup and logs the evidence locally. The launcher decides whether to rejoin.
 
 Managed launches can set `DashboardSlot` to keep each instance’s reports separate. A local `CollectionWatch` table tracks active collection time across rounds and resets when a pickup is confirmed.
 

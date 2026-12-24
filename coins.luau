@@ -532,7 +532,7 @@ type Result = {
 	version: string,
 	early: boolean?,
 }
-local VERSION = "24 Dec i"
+local VERSION = "24 Dec j"
 local MAX_RESULTS = 500
 local historyFile = `CoinPuller-history-{player.UserId}.json`
 local history: { Result } = {}
@@ -1376,6 +1376,32 @@ do
 			end
 		end)
 	end
+
+	-- Three poor rounds in a row: they end too fast, or there is nothing left to earn.
+	local poor = 0
+	function trouble.finished(collected: number, seconds: number)
+		if not enabled or seconds < 5 then
+			return
+		end
+		poor = if collected < 15 then poor + 1 else 0
+		if poor >= 3 then
+			poor = 0
+			signal("few_coins")
+		end
+	end
+
+	-- Too few players or a stuck server: no round to play for 5 minutes.
+	local waitingSince: number? = nil
+	function trouble.waiting(now: number, waiting: boolean)
+		if not waiting then
+			waitingSince = nil
+		elseif not waitingSince then
+			waitingSince = now
+		elseif now - waitingSince >= 300 then
+			waitingSince = now
+			signal("no_rounds")
+		end
+	end
 end
 -- SERVER TROUBLE END
 
@@ -1411,6 +1437,7 @@ local function clearRound()
 			waiting = (tonumber(totals.waitingMs) or 0) / 1000,
 		})
 		task.delay(1, log.autosave)
+		trouble.finished(stats.coins, stats.seconds)
 	end
 	stats = newStats()
 	roundId += 1
@@ -3078,11 +3105,13 @@ local function update(step: number)
 	local root = rootOf(player)
 	if not enabled or not roundOn or died or not root or not inRound(player) then
 		trouble.activity(0, false)
+		trouble.waiting(os.clock(), enabled)
 		resetRoute()
 		show(if not enabled then "Paused" elseif died and roundOn then "Out this round" else "Waiting for round")
 		return
 	end
 	local now = os.clock()
+	trouble.waiting(now, false)
 	trouble.play(now, root, if movingRoot == root and movingRound == roundId then lastStep else nil)
 	if (target and movingRoot ~= root) or roundId ~= movingRound then
 		resetRoute()

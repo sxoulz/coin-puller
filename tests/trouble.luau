@@ -90,3 +90,37 @@ assert(watch.seconds == 180 and watch.active)
 monitor.pickup()
 assert(watch.seconds == 0)
 print("Playable time across rounds, inactive periods and confirmed pickup reset passed")
+
+-- Poor rounds and empty servers.
+local function heard()
+	local list = table.concat(calls, " ")
+	table.clear(calls)
+	return list
+end
+local again = luau.load("local enabled, running, roundOn, roundId = true, true, true, 1\n" .. block .. "\nreturn trouble", {
+	environment = {
+		log = { emit = function() end },
+		task = { defer = function(fn, value) fn(value) end },
+		config = { OnServerTrouble = function(reason) table.insert(calls, reason) end },
+	},
+})()
+heard()
+for _, coins in { 5, 12, 50, 3, 14, 25, 0 } do
+	again.finished(coins, 40)
+end
+again.finished(0, 1)
+again.finished(9, 40)
+assert(heard() == "", "a good round must break the streak and a blink doesn't count")
+again.finished(2, 40)
+assert(heard() == "few_coins")
+for at = 0, 299 do
+	again.waiting(at, true)
+end
+again.waiting(300, false)
+for at = 301, 600 do
+	again.waiting(at, true)
+end
+assert(heard() == "", "normal waiting between rounds")
+again.waiting(601, true)
+assert(heard() == "no_rounds")
+print("Poor rounds and empty server checks passed")
