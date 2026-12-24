@@ -3,7 +3,7 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local Vector3 = require("@lune/roblox").Vector3
 local block = assert(fs.readFile("coins.luau"):match("%-%- SERVER TROUBLE START(.-)%-%- SERVER TROUBLE END"))
-local calls, pending = {}, {}
+local calls, pending, watch = {}, {}, {}
 local monitor, nextRound, pause = luau.load(
 	"local enabled, running, roundOn, roundId = true, true, true, 1\n"
 		.. block
@@ -20,6 +20,7 @@ local monitor, nextRound, pause = luau.load(
 			},
 			log = { emit = function() end },
 			config = {
+				CollectionWatch = watch,
 				OnServerTrouble = function(reason)
 					table.insert(calls, reason)
 				end,
@@ -75,3 +76,17 @@ pause()
 die(7)
 assert(#calls == 2, "paused during confirmation")
 print("Fling direction, falls, duplicate deaths, round cleanup, streak reset and pause passed")
+
+for _ = 1, 200 do
+	monitor.activity(0.5, true)
+end
+monitor.activity(100, false)
+assert(watch.seconds == 100 and not watch.active)
+nextRound()
+for _ = 1, 160 do
+	monitor.activity(0.5, true)
+end
+assert(watch.seconds == 180 and watch.active)
+monitor.pickup()
+assert(watch.seconds == 0)
+print("Playable time across rounds, inactive periods and confirmed pickup reset passed")

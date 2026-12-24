@@ -448,7 +448,11 @@ do
 			-- Accounts are only numbered. The list that says which is which stays on this device.
 			local known = load(slots) or {}
 			local id = tostring(player.UserId)
-			if type(known[id]) ~= "number" then
+			-- A managed instance has a fixed dashboard slot, even on a cloned installation.
+			local assigned = config and config.DashboardSlot
+			if type(assigned) == "number" and assigned % 1 == 0 and assigned >= 1 and assigned <= 50 then
+				known[id] = assigned
+			elseif type(known[id]) ~= "number" then
 				local highest = 0
 				for _, value in known do
 					highest = math.max(highest, tonumber(value) or 0)
@@ -526,7 +530,7 @@ type Result = {
 	version: string,
 	early: boolean?,
 }
-local VERSION = "24 Dec f"
+local VERSION = "24 Dec g"
 local MAX_RESULTS = 500
 local historyFile = `CoinPuller-history-{player.UserId}.json`
 local history: { Result } = {}
@@ -1298,6 +1302,22 @@ do
 	local activeRound, playedAt, lastAlive = -1, 0, 0
 	local earlyDeaths, counted, flung = 0, false, false
 	local callback = config.OnServerTrouble
+	-- Accumulate playable seconds across short rounds. The managed launcher
+	-- reads this local table, so a confirmed pickup can also cancel a pending hop.
+	local watch = config.CollectionWatch
+	function trouble.activity(step: number, active: boolean)
+		if type(watch) == "table" then
+			watch.active = active
+			if active then
+				watch.seconds = (watch.seconds or 0) + math.clamp(step, 0, 0.5)
+			end
+		end
+	end
+	function trouble.pickup()
+		if type(watch) == "table" then
+			watch.seconds = 0
+		end
+	end
 
 	local function signal(reason: string)
 		log.emit("server_trouble", { reason = reason, earlyDeaths = earlyDeaths })
@@ -1509,6 +1529,7 @@ onRemote("CoinCollected", function(kind, count, max)
 	local credited = enabled and not died and inRound(player) and gain > 0
 	log.bag(key, amount, gain, credited)
 	if credited then
+		trouble.pickup()
 		stats.coins += gain
 		for _ = 1, math.min(gain, 20) do
 			table.insert(stats.pickups, math.round(stats.seconds * 10) / 10)
@@ -2824,6 +2845,7 @@ end
 local function update(step: number)
 	local root = rootOf(player)
 	if not enabled or not roundOn or died or not root or not inRound(player) then
+		trouble.activity(0, false)
 		resetRoute()
 		show(if not enabled then "Paused" elseif died and roundOn then "Out this round" else "Waiting for round")
 		return
@@ -2916,6 +2938,7 @@ local function update(step: number)
 			end
 		end
 	end
+	trouble.activity(step, target ~= nil or idle == "Waiting for coins")
 	if target or idle ~= "Bag full" then
 		stats.seconds += step
 		stats.rivalSeconds += step * rivalCount

@@ -83,6 +83,8 @@ Off unless you set it up. With a `CoinPuller-dashboard.json` file containing `ur
 
 A launcher can supply `CoinPullerConfig.OnServerTrouble`. It receives `fling` for a strong velocity spike with matching movement or spin, or `early_deaths` after three consecutive played rounds with deaths in the first 30 seconds. The script skips round cleanup and logs the evidence locally. The launcher decides whether to rejoin.
 
+Managed launches can set `DashboardSlot` to keep each instance’s reports separate. A local `CollectionWatch` table tracks active collection time across rounds and resets when a pickup is confirmed.
+
 ## Tests
 
 Run `lune run tests/trouble.luau` for fling and early death checks, `lune run tests/start.luau` for the round start, `lune run tests/safety.luau` for murderer checks and saved history, `lune run tests/christmas.luau` for pass purchases and `lune run tests/session.luau` for session logs.

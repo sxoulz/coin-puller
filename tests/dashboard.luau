@@ -4,13 +4,14 @@ local luau = require("@lune/luau")
 local serde = require("@lune/serde")
 local task = require("@lune/task")
 local block = assert(fs.readFile("coins.luau"):match("%-%- DASHBOARD START(.-)%-%- DASHBOARD END"))
-local function open(files, code)
+local function open(files, code, slot)
 	local sent = {}
 	local state = { code = code }
 	local dashboard = luau.load(block .. "\nreturn dashboard", {
 		environment = {
 			task = task,
 			diskEnabled = true,
+			config = { DashboardSlot = slot },
 			player = { UserId = 987654321 },
 			http = {
 				JSONEncode = function(_, data)
@@ -46,7 +47,10 @@ end
 local off, nothing = open({}, 200)
 off.event({ kind = "tier" })
 assert(not off.on and not off.post({ live = {} }) and #nothing == 0, "sent something without being set up")
-assert(not open({ ["CoinPuller-dashboard.json"] = '{"url":"http://plain.example","key":"k"}' }, 200).on, "accepted an unencrypted address")
+assert(
+	not open({ ["CoinPuller-dashboard.json"] = '{"url":"http://plain.example","key":"k"}' }, 200).on,
+	"accepted an unencrypted address"
+)
 assert(not open({ ["CoinPuller-dashboard.json"] = "broken {" }, 200).on)
 
 local files = {
@@ -76,3 +80,6 @@ local count = #sent
 dashboard.post({ live = {} })
 assert(not dashboard.on and #sent == count, "kept sending with a wrong key")
 print("Dashboard privacy, offline and wrong key checks passed")
+
+local copy, uploads = open(files, 200, 1)
+assert(copy.post({ live = {} }) and serde.decode("json", uploads[1].Body).slot == 1)
