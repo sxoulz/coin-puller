@@ -1242,6 +1242,15 @@ local function safeAhead(start: Vector3, goal: Vector3, threat: Vector3): boolea
 	return safeRoute(start, start + path.Unit * LOOK_AHEAD, threat)
 end
 
+local function bagsFull(): boolean
+	for _, bag in bags do
+		if not (bag.max > 0 and bag.count >= bag.max) then
+			return false
+		end
+	end
+	return next(bags) ~= nil
+end
+
 local function available(coin: BasePart): (boolean, string)
 	if not coin:IsDescendantOf(workspace) then
 		return false, "removed"
@@ -1699,13 +1708,7 @@ local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
 		if unsafe then
 			return nil, "Murderer nearby"
 		end
-		local full = next(bags) ~= nil
-		for _, bag in bags do
-			if bag.max <= 0 or bag.count < bag.max then
-				full = false
-			end
-		end
-		return nil, if full then "Bag full" else "Waiting for coins"
+		return nil, if bagsFull() then "Bag full" else "Waiting for coins"
 	end
 	local runners: { Runner } = { { id = player.UserId, pos = point(origin), speed = speed } }
 	if avoidRivals then
@@ -3103,7 +3106,8 @@ end
 
 local function update(step: number)
 	local root = rootOf(player)
-	if not enabled or not roundOn or died or not root or not inRound(player) then
+	local role = roleOf(player)
+	if not enabled or not roundOn or died or not root or not role then
 		trouble.activity(0, false)
 		trouble.waiting(os.clock(), enabled)
 		resetRoute()
@@ -3112,6 +3116,19 @@ local function update(step: number)
 	end
 	local now = os.clock()
 	trouble.waiting(now, false)
+	if role.Role == "Murderer" and bagsFull() then
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.Health > 0 then
+			-- Mark this round over locally before Died can count it as an early death.
+			died = true
+			resetRoute()
+			trouble.activity(0, false)
+			log.emit("murderer_bag_reset", {})
+			humanoid.Health = 0
+			return
+		end
+	end
 	trouble.play(now, root, if movingRoot == root and movingRound == roundId then lastStep else nil)
 	if (target and movingRoot ~= root) or roundId ~= movingRound then
 		resetRoute()

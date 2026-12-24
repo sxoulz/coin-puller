@@ -8,6 +8,8 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/sxoulz/coin-puller/re
 
 Drag anywhere on the bar outside the buttons. **Start** and **Pause** work without the full menu. **Menu** or **Right Shift** loads [WindUI](https://github.com/Footagesus/WindUI/tree/1.6.66) on demand. Minimize to return to the bar. If the menu download fails, the bar stays active and **Retry** tries again. Closing the window with **X** and confirming stops everything.
 
+While collection is enabled, each account resets its character once per round if it is the Murderer and all tracked bags are full. Other roles stay alive. This reset does not count toward early-death server changes.
+
 ## Round stats
 
 **Farm** shows the current round, or the last completed round while waiting. **Copy round stats** includes the totals and current settings when clipboard access is available.
