@@ -108,7 +108,8 @@ local function beatsMe(rival: Runner, goal: Point, mine: number, committed: bool
 end
 
 -- Keep the current route unless it disappears, becomes unsafe or is a losing race.
-local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): K?
+type Evaluation<K> = { rival: { [K]: number }, scores: { [K]: number } }
+local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?, evaluation: Evaluation<K>?): (K?, string)
 	local me = runners[1]
 	type Option = { index: number, eta: number }
 	local free: { Option }, contested: { Option } = {}, {}
@@ -123,6 +124,9 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 		for r = 2, #runners do
 			if beatsMe(runners[r], coin.pos, mine, coin.key == current, me.id) then
 				choices = contested
+				if evaluation then
+					evaluation.rival[coin.key] = distance(runners[r].pos, coin.pos) / runners[r].speed
+				end
 				break
 			end
 		end
@@ -143,10 +147,10 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 	end
 	-- A close pickup is worth trying even if another runner looks a fraction faster.
 	if closest <= PICKUP_RADIUS then
-		return close
+		return close, "pickup_radius"
 	end
 	if keepDistance < math.huge and (closestFree > CLOSE_RADIUS or keepDistance <= 1.75 * closestFree) then
-		return current
+		return current, "keep_route"
 	end
 
 	-- When boxed in, exclude each rival's most likely first stop, not every coin near them.
@@ -170,13 +174,13 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 	end
 	local options = if #free > 0 then free else contested
 	if #options == 0 then
-		return nil
+		return nil, "no_options"
 	end
 	table.sort(options, function(a: Option, b: Option)
 		return a.eta < b.eta
 	end)
 	if #options == 1 or options[1].eta * me.speed <= CLOSE_RADIUS then
-		return coins[options[1].index].key
+		return coins[options[1].index].key, if #options == 1 then "only_option" else "nearest"
 	end
 
 	-- Bound the forecast to local pickups. Keep the contested ones in the
@@ -211,11 +215,14 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 			break
 		end
 		local score = rollout(runners, forecast, indices[option.index] or option.index) - delay * 0.7
+		if evaluation then
+			evaluation.scores[coins[option.index].key] = score
+		end
 		if score > bestScore then
 			bestKey, bestScore = coins[option.index].key, score
 		end
 	end
-	return bestKey
+	return bestKey, "forecast"
 end
 -- PLANNER END
 
@@ -326,10 +333,392 @@ local function flushPrefs()
 	end
 end
 
+local connections: { RBXScriptConnection } = {}
+local coins: { [BasePart]: true } = {}
+local skipUntil: { [BasePart]: number } = {}
+local retry: { [BasePart]: boolean } = {}
+local scanOrigin: Vector3? = nil
+local bags: { [string]: { count: number, max: number } } = {}
+local roles: { [any]: any } = {}
+local roundOn, died = false, false
+local roundId = 0
+local bagVersion = 0
+
+-- Round counters use reported bag changes, never local touch attempts.
+local function newStats()
+	return { coins = 0, seconds = 0, losses = 0 }
+end
+local stats = newStats()
+local previousRound: typeof(stats)? = nil
+local function rate(round: typeof(stats)): string
+	if round.seconds < 1 then
+		return "–"
+	end
+	return string.format("%.1f", 60 * round.coins / round.seconds)
+end
+local function summary(round: typeof(stats)): string
+	local elapsed = math.floor(round.seconds)
+	return string.format(
+		"%d coins in %d:%02d   ·   %s/min   ·   %d est. losses",
+		round.coins,
+		math.floor(elapsed / 60),
+		elapsed % 60,
+		rate(round),
+		round.losses
+	)
+end
+
+-- Session diagnostics stay local. Keep scalar snapshots, not instances or player IDs.
+-- JSON encoding only runs on export. The circular buffer bounds long-session memory.
+-- SESSION LOG START
+local function createLog()
+	type Event = { [string]: unknown }
+	local capacity = 16000
+	local events: { Event } = {}
+	local started, serial, round = os.clock(), 0, 0
+	local fileName = `CoinPuller-session-{os.time()}.json`
+	local ids: { [BasePart]: number } = {}
+	setmetatable(ids, { __mode = "k" })
+	local nextId = 0
+	local function id(coin: BasePart): number
+		if not ids[coin] then
+			nextId += 1
+			ids[coin] = nextId
+		end
+		return ids[coin]
+	end
+	local function ms(seconds: number): number
+		return math.round(seconds * 1000)
+	end
+	local function tenth(value: number): number
+		return math.round(value * 10) / 10
+	end
+	local function emit(name: string, fields: Event)
+		fields.event = name
+		fields.round = round
+		fields.timeMs = ms(os.clock() - started)
+		events[serial % capacity + 1] = fields
+		serial += 1
+	end
+	local function settings(): Event
+		return { speed = speed, enabled = enabled, avoidRivals = avoidRivals, under = under, murdererDistance = radius }
+	end
+	local previous = settings()
+	local function changed()
+		local current = settings()
+		for key, value in current do
+			if previous[key] ~= value then
+				previous = current
+				emit("settings", current)
+				break
+			end
+		end
+	end
+
+	local function counters()
+		return {
+			travel = 0,
+			waiting = 0,
+			collecting = 0,
+			distance = 0,
+			switches = 0,
+			stalls = 0,
+			retries = 0,
+			plans = 0,
+			planSeconds = 0,
+		}
+	end
+	local totals = counters()
+	local function snapshot(): Event
+		return {
+			activeMs = ms(stats.seconds),
+			coins = stats.coins,
+			estimatedLosses = stats.losses,
+			coinsPerMinute = if stats.seconds >= 1 then tenth(60 * stats.coins / stats.seconds) else nil,
+			travelMs = ms(totals.travel),
+			waitingMs = ms(totals.waiting),
+			pickupMs = ms(totals.collecting),
+			studs = tenth(totals.distance),
+			observedSpeed = if totals.travel > 0 then tenth(totals.distance / totals.travel) else nil,
+			switches = totals.switches,
+			stalls = totals.stalls,
+			retries = totals.retries,
+			decisions = totals.plans,
+			planningMs = ms(totals.planSeconds),
+		}
+	end
+	local function export(): string
+		local ordered = {}
+		local dropped = math.max(0, serial - capacity)
+		for index = dropped, serial - 1 do
+			table.insert(ordered, events[index % capacity + 1])
+		end
+		return http:JSONEncode({
+			schema = "coin-puller/1",
+			elapsedMs = ms(os.clock() - started),
+			droppedEvents = dropped,
+			settings = settings(),
+			activeRound = roundOn,
+			current = if roundOn then snapshot() else nil,
+			events = ordered,
+		})
+	end
+	local function save(toFile: boolean)
+		local ok, reason = pcall(function()
+			local data = export()
+			if toFile then
+				env.writefile(fileName, data)
+			else
+				env.setclipboard(data)
+			end
+		end)
+		if ok then
+			notify(if toFile then `Saved {fileName}` else "Session log copied.")
+		else
+			warn("Session log export failed", reason)
+			notify("Could not export the session log. The recording is still available.")
+		end
+	end
+
+	local lastState, lastSample = "", 0
+	local previousPos: Vector3? = nil
+	local previousTravel = false
+	local maxStep, lastCorrection = 0, -math.huge
+	local skipped: { [number]: string } = {}
+	local predictions: { [number]: number } = {}
+	type Attempt = { coin: number, kind: string, at: number }
+	local pending: { Attempt } = {}
+	local function prune()
+		local now = os.clock()
+		while pending[1] and now - pending[1].at > 2 do
+			local expired = pending[1]
+			table.remove(pending, 1)
+			emit("no_matching_update", { coin = expired.coin })
+		end
+	end
+	local function start(source: string)
+		round += 1
+		totals = counters()
+		lastCorrection = -math.huge
+		lastState, lastSample, previousPos, previousTravel, maxStep = "", 0, nil, false, 0
+		table.clear(skipped)
+		table.clear(predictions)
+		table.clear(pending)
+		emit("round_start", { source = source, settings = settings() })
+	end
+	local function state(value: string)
+		if lastState ~= value then
+			lastState = value
+			emit("state", { value = value })
+		end
+		if not enabled or not roundOn or died or value == "Waiting for round" then
+			previousPos, previousTravel = nil, false
+		end
+	end
+	local function motion(
+		dt: number,
+		pos: Vector3,
+		coin: BasePart?,
+		touching: boolean,
+		correction: number,
+		active: boolean
+	)
+		if not active then
+			previousPos, previousTravel = nil, false
+			return
+		end
+		if previousPos and previousTravel then
+			totals.distance += (pos - previousPos).Magnitude
+		end
+		previousPos, previousTravel = pos, coin ~= nil and not touching
+		if not coin then
+			totals.waiting += dt
+		elseif touching then
+			totals.collecting += dt
+		else
+			totals.travel += dt
+		end
+		maxStep = math.max(maxStep, dt)
+		if correction >= 2 and stats.seconds - lastCorrection >= 0.3 then
+			emit("position_gap", { coin = if coin then id(coin) else nil, studs = tenth(correction) })
+			lastCorrection = stats.seconds
+		end
+		if stats.seconds - lastSample >= 2 then
+			prune()
+			local data = snapshot()
+			data.maxFrameMs = ms(maxStep)
+			data.x, data.y, data.z = tenth(pos.X), tenth(pos.Y), tenth(pos.Z)
+			if coin then
+				data.coin = id(coin)
+				data.remaining = tenth((coin.Position - pos).Magnitude)
+			end
+			emit("sample", data)
+			lastSample, maxStep = stats.seconds, 0
+		end
+	end
+	local function skip(coin: BasePart, reason: string, distanceToCoin: number, rival: number?, score: number?)
+		local key = id(coin)
+		if skipped[key] == reason then
+			return
+		end
+		skipped[key] = reason
+		if rival then
+			predictions[key] = os.clock() + rival
+		end
+		emit("skip", {
+			coin = key,
+			reason = reason,
+			studs = tenth(distanceToCoin),
+			myEtaMs = ms(distanceToCoin / speed),
+			score = if score then math.round(score * 1000) / 1000 else nil,
+			rivalEtaMs = if rival then ms(rival) else nil,
+		})
+	end
+	local function gone(coin: BasePart)
+		local key = ids[coin]
+		if not key then
+			return
+		end
+		local eta = predictions[key]
+		if eta then
+			emit("predicted_target_gone", { coin = id(coin), relativeToRivalEtaMs = ms(os.clock() - eta) })
+			predictions[key] = nil
+		end
+	end
+	local function decide(
+		coin: BasePart?,
+		old: BasePart?,
+		why: string,
+		origin: Vector3,
+		elapsed: number,
+		eligible: number,
+		rivals: number,
+		rivalEta: number?,
+		score: number?
+	)
+		totals.plans += 1
+		totals.planSeconds += elapsed
+		if coin then
+			skipped[id(coin)] = nil
+		end
+		if not coin and not old then
+			return
+		end
+		local d = if coin then (coin.Position - origin).Magnitude else nil
+		emit("plan", {
+			coin = if coin then id(coin) else nil,
+			from = if old then id(old) else nil,
+			reason = why,
+			eligible = eligible,
+			rivals = rivals,
+			studs = if d then tenth(d) else nil,
+			myEtaMs = if d then ms(d / speed) else nil,
+			rivalEtaMs = if rivalEta then ms(rivalEta) else nil,
+			score = if score then math.round(score * 1000) / 1000 else nil,
+			costUs = math.round(elapsed * 1000000),
+		})
+	end
+	local routeAt = 0
+	local function route(coin: BasePart?, old: BasePart?, cause: string, origin: Vector3)
+		local now = os.clock()
+		if old and coin then
+			totals.switches += 1
+		end
+		if coin then
+			skipped[id(coin)] = nil
+		end
+		local delta = if coin then coin.Position - origin else nil
+		emit("target", {
+			dx = if delta then tenth(delta.X) else nil,
+			dy = if delta then tenth(delta.Y) else nil,
+			dz = if delta then tenth(delta.Z) else nil,
+			coin = if coin then id(coin) else nil,
+			from = if old then id(old) else nil,
+			cause = cause,
+			previousMs = if old then ms(now - routeAt) else nil,
+			studs = if delta then tenth(delta.Magnitude) else nil,
+			previousRemaining = if old then tenth((old.Position - origin).Magnitude) else nil,
+		})
+		routeAt = now
+	end
+	local function targetEnd(coin: BasePart, reason: string, remaining: number, gap: number, loss: boolean)
+		if reason == "stalled" or reason == "displaced" then
+			totals.stalls += 1
+		end
+		emit("target_end", {
+			coin = id(coin),
+			reason = reason,
+			remaining = tenth(remaining),
+			gap = tenth(gap),
+			durationMs = ms(os.clock() - routeAt),
+			estimatedLoss = loss,
+		})
+	end
+	local function attempt(coin: BasePart, again: boolean)
+		prune()
+		if again then
+			totals.retries += 1
+		end
+		local now = os.clock()
+		table.insert(pending, { coin = id(coin), kind = tostring(coin:GetAttribute("CoinID") or ""), at = now })
+		emit("attempt", { coin = id(coin), travelMs = ms(now - routeAt), retry = again })
+	end
+	local function bag(key: string, count: number, gain: number, credited: boolean)
+		prune()
+		local matches = 0
+		local candidate: Attempt? = nil
+		if gain > 0 then
+			for i = #pending, 1, -1 do
+				local item = pending[i]
+				if item.kind == key or item.kind == "" then
+					matches += 1
+					candidate = item
+					table.remove(pending, i)
+				end
+			end
+		end
+		-- A bag update contains no coin identifier. Do not assign ambiguous confirmations.
+		local match = if matches == 1 and gain == 1 then candidate else nil
+		emit("bag", {
+			count = count,
+			gain = gain,
+			credited = credited,
+			possibleAttempts = matches,
+			possibleCoin = if match then match.coin else nil,
+			estimatedDelayMs = if match then ms(os.clock() - match.at) else nil,
+		})
+	end
+	emit("start", settings())
+	return {
+		emit = emit,
+		save = save,
+		export = export,
+		changed = changed,
+		start = start,
+		snapshot = snapshot,
+		state = state,
+		motion = motion,
+		skip = skip,
+		gone = gone,
+		decide = decide,
+		route = route,
+		targetEnd = targetEnd,
+		attempt = attempt,
+		bag = bag,
+		count = function()
+			return math.min(serial, capacity), math.max(0, serial - capacity)
+		end,
+	}
+end
+-- SESSION LOG END
+local log = createLog()
+shared_.CoinPullerLog = log.export
+
 local function savePrefs()
 	if not running then
 		return
 	end
+	log.changed()
 	shared_.CoinPullerPreferences = {
 		user = player.UserId,
 		Speed = speed,
@@ -347,17 +736,6 @@ local function savePrefs()
 		task.delay(0.35, flushPrefs)
 	end
 end
-
-local connections: { RBXScriptConnection } = {}
-local coins: { [BasePart]: true } = {}
-local skipUntil: { [BasePart]: number } = {}
-local retry: { [BasePart]: boolean } = {}
-local scanOrigin: Vector3? = nil
-local bags: { [string]: { count: number, max: number } } = {}
-local roles: { [any]: any } = {}
-local roundOn, died = false, false
-local roundId = 0
-local bagVersion = 0
 
 local function connect(signal: RBXScriptSignal, callback: (...any) -> ())
 	table.insert(connections, signal:Connect(callback))
@@ -406,15 +784,21 @@ local function safeRoute(start: Vector3, goal: Vector3, threat: Vector3): boolea
 	return (goal - threat).Magnitude >= radius and (t == 0 or (offset - path * t).Magnitude >= radius)
 end
 
-local function available(coin: BasePart): boolean
-	if not coin:IsDescendantOf(workspace) or coin:GetAttribute("Collected") == true then
-		return false
+local function available(coin: BasePart): (boolean, string)
+	if not coin:IsDescendantOf(workspace) then
+		return false, "removed"
+	end
+	if coin:GetAttribute("Collected") == true then
+		return false, "collected"
 	end
 	if os.clock() < (skipUntil[coin] or 0) then
-		return false
+		return false, if retry[coin] then "awaiting_update" else "cooldown"
 	end
 	local bag = bags[tostring(coin:GetAttribute("CoinID") or "")]
-	return not (bag and bag.max > 0 and bag.count >= bag.max)
+	if bag and bag.max > 0 and bag.count >= bag.max then
+		return false, "full"
+	end
+	return true, "eligible"
 end
 
 -- Coins
@@ -437,6 +821,9 @@ connect(workspace.DescendantAdded, function(item)
 end)
 connect(workspace.DescendantRemoving, function(item)
 	if item:IsA("BasePart") then
+		if coins[item] then
+			log.gone(item)
+		end
 		coins[item] = nil
 		skipUntil[item] = nil
 		retry[item] = nil
@@ -448,30 +835,6 @@ for _, item in workspace:GetDescendants() do
 	end
 end
 
--- Round counters use reported bag changes, never local touch attempts.
-local function newStats()
-	return { coins = 0, seconds = 0, losses = 0 }
-end
-local stats = newStats()
-local previousRound: typeof(stats)? = nil
-local function rate(round: typeof(stats)): string
-	if round.seconds < 1 then
-		return "–"
-	end
-	return string.format("%.1f", 60 * round.coins / round.seconds)
-end
-local function summary(round: typeof(stats)): string
-	local elapsed = math.floor(round.seconds)
-	return string.format(
-		"%d coins in %d:%02d   ·   %s/min   ·   %d est. losses",
-		round.coins,
-		math.floor(elapsed / 60),
-		elapsed % 60,
-		rate(round),
-		round.losses
-	)
-end
-
 -- Round state
 local function setRoles(data: any)
 	if type(data) == "table" then
@@ -479,6 +842,9 @@ local function setRoles(data: any)
 	end
 end
 local function clearRound()
+	if roundOn then
+		log.emit("round_end", log.snapshot())
+	end
 	if stats.seconds > 0 or stats.coins > 0 then
 		previousRound = stats
 	end
@@ -489,9 +855,10 @@ local function clearRound()
 	table.clear(retry)
 	table.clear(bags)
 end
-local function newRound()
+local function newRound(source: string)
 	clearRound()
 	roundOn, died = true, false
+	log.start(source)
 end
 local function endRound()
 	clearRound()
@@ -550,12 +917,12 @@ local function refreshRoles()
 end
 onRemote("PlayerDataChanged", setRoles)
 onRemote("RoundStart", function(_, data)
-	newRound()
+	newRound("RoundStart")
 	setRoles(data)
 end)
 onRemote("CoinsStarted", function()
 	if not roundOn then
-		newRound()
+		newRound("CoinsStarted")
 	end
 	refreshRoles()
 end)
@@ -570,7 +937,9 @@ onRemote("CoinCollected", function(kind, count, max)
 	local previous = bags[key]
 	-- Loading mid-round must not credit the entire pre-existing bag.
 	local gain = if previous then amount - previous.count else math.min(1, amount)
-	if enabled and not died and inRound(player) and gain > 0 then
+	local credited = enabled and not died and inRound(player) and gain > 0
+	log.bag(key, amount, gain, credited)
+	if credited then
 		stats.coins += gain
 	end
 	bagVersion += 1
@@ -585,6 +954,7 @@ task.spawn(function()
 	refreshRoles()
 	if running and roundId == 0 and next(coins) and inRound(player) then
 		roundOn = true
+		log.start("joined_mid_round")
 	end
 	while running do
 		task.wait(8)
@@ -651,27 +1021,51 @@ local function nearby(root: BasePart, origin: Vector3): BasePart?
 	local threat = murdererPosition()
 	for coin in coins do
 		local d = (origin - coin.Position).Magnitude
-		if d <= best and available(coin) and (not threat or safeRoute(root.Position, coin.Position, threat)) then
+		if d > PICKUP_RADIUS then
+			continue
+		end
+		local ok, reason = available(coin)
+		if not ok then
+			log.skip(coin, reason, d, nil)
+		elseif threat and not safeRoute(root.Position, coin.Position, threat) then
+			log.skip(coin, "murderer", d, nil)
+		elseif d <= best then
+			if nearest then
+				log.skip(nearest, "closer_pickup", best, nil)
+			end
 			best, nearest = d, coin
+		else
+			log.skip(coin, "closer_pickup", d, nil)
 		end
 	end
 	return nearest
 end
 
 local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
+	local started = os.clock()
 	local list: { Coin<BasePart> } = {}
 	local threat = murdererPosition()
 	local unsafe = false
+	local origin = pickupOrigin(root)
 	for coin in coins do
-		if available(coin) then
-			if threat and not safeRoute(root.Position, coin.Position, threat) then
-				unsafe = true
-			else
-				table.insert(list, { key = coin, pos = point(coin.Position) })
+		local ok, reason = available(coin)
+		if ok and threat and not safeRoute(root.Position, coin.Position, threat) then
+			ok, reason, unsafe = false, "murderer", true
+		end
+		if ok then
+			table.insert(list, { key = coin, pos = point(coin.Position) })
+		else
+			if reason == "collected" or reason == "removed" then
+				log.gone(coin)
+			end
+			local d = (origin - coin.Position).Magnitude
+			if d <= CLOSE_RADIUS or coin == current then
+				log.skip(coin, reason, d, nil)
 			end
 		end
 	end
 	if #list == 0 then
+		log.decide(nil, current, if unsafe then "murderer" else "empty", origin, os.clock() - started, 0, 0, nil, nil)
 		if unsafe then
 			return nil, "Murderer nearby"
 		end
@@ -683,21 +1077,50 @@ local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
 		end
 		return nil, if full then "Bag full" else "Waiting for coins"
 	end
-	local origin = pickupOrigin(root)
 	local runners: { Runner } = { { id = player.UserId, pos = point(origin), speed = speed } }
-	if not avoidRivals then
-		return choose(runners, list, current), "Collecting"
+	if avoidRivals then
+		for other, track in tracks do
+			local otherRoot = rootOf(other)
+			if otherRoot and inRound(other) and track.dir and os.clock() - track.movedAt < 0.45 then
+				table.insert(
+					runners,
+					{ id = other.UserId, pos = point(otherRoot.Position), speed = track.speed, dir = point(track.dir) }
+				)
+			end
+		end
 	end
-	for other, track in tracks do
-		local otherRoot = rootOf(other)
-		if otherRoot and inRound(other) and track.dir and os.clock() - track.movedAt < 0.45 then
-			table.insert(
-				runners,
-				{ id = other.UserId, pos = point(otherRoot.Position), speed = track.speed, dir = point(track.dir) }
+	local evaluation: Evaluation<BasePart> = { rival = {}, scores = {} }
+	local selected, why = choose(runners, list, current, evaluation)
+	local elapsed = os.clock() - started
+	log.decide(
+		selected,
+		current,
+		why,
+		origin,
+		elapsed,
+		#list,
+		#runners - 1,
+		if selected then evaluation.rival[selected] else nil,
+		if selected then evaluation.scores[selected] else nil
+	)
+	for _, item in list do
+		local coin = item.key
+		if coin == selected then
+			continue
+		end
+		local d = (origin - coin.Position).Magnitude
+		local rival = evaluation.rival[coin]
+		if d <= CLOSE_RADIUS or coin == current or (rival and d <= 18) or evaluation.scores[coin] then
+			log.skip(
+				coin,
+				if rival then "rival" elseif evaluation.scores[coin] then "lower_score" else why,
+				d,
+				rival,
+				evaluation.scores[coin]
 			)
 		end
 	end
-	return choose(runners, list, current), "Collecting"
+	return selected, "Collecting"
 end
 
 -- Only request earned rewards. Server updates are the source of truth.
@@ -860,8 +1283,13 @@ local function release()
 		local position = if below then root.Position + Vector3.new(0, 2.5, 0) else root.Position
 		local exit = exitPosition(position)
 		if exit then
+			local shift = (exit - position).Magnitude
+			if shift > 0.1 then
+				log.emit("clearance_recovery", { studs = math.round(shift * 10) / 10 })
+			end
 			root.CFrame = travelRotation + exit
 		else
+			log.emit("no_clear_space", {})
 			warn("Coin puller could not find clear space nearby")
 		end
 	end
@@ -1082,15 +1510,23 @@ type Paragraph = { SetDesc: (Paragraph, string) -> (), SetTitle: (Paragraph, str
 type Switch = { Set: (Switch, boolean, boolean) -> () }
 local status: Paragraph? = nil
 local rewardStatus: Paragraph? = nil
+local logStatus: Paragraph? = nil
 local farmToggle: Switch? = nil
 local rewardSummary = ""
 local lastState, lastBag, lastSecond = "", -1, -1
 local function show(state: string)
+	log.state(state)
 	local second = math.floor(stats.seconds)
 	if lastState == state and lastBag == bagVersion and lastSecond == second then
 		return
 	end
 	lastState, lastBag, lastSecond = state, bagVersion, second
+	if logStatus then
+		local kept, dropped = log.count()
+		logStatus:SetTitle(
+			if dropped > 0 then `{kept} events · {dropped} older events dropped` else `Recording · {kept} events`
+		)
+	end
 	stateText.Text = if state == "Waiting for round" then "Between rounds" else state
 	dot.BackgroundColor3 = if state == "Collecting" then green elseif enabled then accent else muted
 	local count, capacity = 0, 0
@@ -1134,6 +1570,7 @@ local function stop()
 		return
 	end
 	running = false
+	log.emit("stop", log.snapshot())
 	flushPrefs()
 	release()
 	clearCharacter()
@@ -1191,6 +1628,32 @@ local function buildMenu()
 	local farm = menu:Tab({ Title = "Farm", Icon = "coins" })
 	local settings = menu:Tab({ Title = "Settings", Icon = "sliders-horizontal" })
 	local rewards = menu:Tab({ Title = "Rewards", Icon = "gift" })
+	local logs = menu:Tab({ Title = "Logs", Icon = "file-text" })
+	logStatus = logs:Paragraph({
+		Title = "Session log",
+		Desc = "Records decisions, movement and pickups across rounds. Nothing is uploaded.",
+	})
+	if type(env.writefile) == "function" then
+		logs:Button({
+			Title = "Save session log",
+			Icon = "download",
+			Callback = function()
+				log.save(true)
+			end,
+		})
+	end
+	if type(env.setclipboard) == "function" then
+		logs:Button({
+			Title = "Copy session log",
+			Icon = "copy",
+			Callback = function()
+				log.save(false)
+			end,
+		})
+	end
+	if type(env.writefile) ~= "function" and type(env.setclipboard) ~= "function" then
+		logs:Paragraph({ Title = "Manual export", Desc = "Get the JSON with getgenv().CoinPullerLog()" })
+	end
 	farmToggle = farm:Toggle({ Title = "Collect coins", Value = enabled, Callback = setEnabled })
 	farm:Slider({
 		Title = "Speed",
@@ -1313,8 +1776,9 @@ local function toggleMenu()
 	end
 	open.Text = if ok then "Menu" else "Retry"
 	if not ok then
+		log.emit("menu_error", {})
 		local partial = window
-		window, status, rewardStatus, farmToggle = nil, nil, nil, nil
+		window, status, rewardStatus, farmToggle, logStatus = nil, nil, nil, nil, nil
 		bar.Visible = true
 		if partial then
 			partial:Destroy()
@@ -1399,18 +1863,31 @@ local function update(step: number)
 		resetRoute()
 		movingRound = roundId
 	end
-	if target and not available(target) then
-		if not touchingSince and not retry[target] and rivalAtCoin(target, pickupOrigin(root)) then
-			stats.losses += 1
+	if target then
+		local ok, reason = available(target)
+		if not ok then
+			local loss = not touchingSince and not retry[target] and rivalAtCoin(target, pickupOrigin(root))
+			log.targetEnd(
+				target,
+				reason,
+				(pickupOrigin(root) - target.Position).Magnitude,
+				(root.Position - intended).Magnitude,
+				loss
+			)
+			if loss then
+				stats.losses += 1
+			end
+			target, touchingSince = nil, nil
+			nextPlan = 0
 		end
-		target, touchingSince = nil, nil
-		nextPlan = 0
 	end
 	local choice = target
+	local cause = "replan"
 	local origin = pickupOrigin(root)
 	if target and touchingSince and not retry[target] and now - touchingSince >= FIRST_ATTEMPT then
 		-- Let confirmation arrive in transit. With no other safe target, finish
 		-- the attempt here rather than waiting idle for the same coin to return.
+		cause = "awaiting_confirmation"
 		skipUntil[target] = now + CONFIRM_WINDOW
 		retry[target] = true
 		choice, idle = plan(root, nil)
@@ -1426,9 +1903,11 @@ local function update(step: number)
 		nextPlan = now + REPLAN_EVERY
 	elseif not touchingSince and (not scanOrigin or (origin - scanOrigin).Magnitude >= SCAN_DISTANCE) then
 		scanOrigin = origin
+		cause = "nearby_pickup"
 		choice = nearby(root, origin) or target
 	end
 	if choice ~= target then
+		log.route(choice, target, cause, origin)
 		intended = root.Position
 		bestDistance, lastProgress, touchingSince, nextTouch = math.huge, now, nil, 0
 		target = choice
@@ -1437,6 +1916,14 @@ local function update(step: number)
 		stats.seconds += step
 	end
 	local coin = target
+	log.motion(
+		step,
+		origin,
+		coin,
+		touchingSince ~= nil,
+		if movingRoot then (root.Position - intended).Magnitude else 0,
+		coin ~= nil or idle ~= "Bag full"
+	)
 	if not coin then
 		if movingRoot then
 			release()
@@ -1455,6 +1942,14 @@ local function update(step: number)
 		or (touchingSince and now - touchingSince > TOUCH_TIME)
 		or (intended - root.Position).Magnitude > 8
 	then
+		local gap = (intended - root.Position).Magnitude
+		log.targetEnd(
+			coin,
+			if gap > 8 then "displaced" elseif touchingSince then "pickup_timeout" else "stalled",
+			remaining,
+			gap,
+			false
+		)
 		retry[coin] = nil
 		skipUntil[coin] = now + SKIP_TIME
 		resetRoute()
@@ -1473,6 +1968,9 @@ local function update(step: number)
 	glide(root, intended)
 	if intended == goal and now >= nextTouch then
 		nextTouch = now + 0.04
+		if not touchingSince then
+			log.attempt(coin, retry[coin] == true)
+		end
 		touchingSince = touchingSince or now
 		touch(root, coin, 0)
 		touch(root, coin, 1)

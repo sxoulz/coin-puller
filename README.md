@@ -16,6 +16,19 @@ Drag anywhere on the bar outside the buttons. **Start** and **Pause** work witho
 - **Coins/min** divides those gains by active minutes. Time spent waiting for coins or a safe route counts. Paused time, lobby waits, death and time with a full bag do not.
 - **Estimated losses** count untouched targets that disappear or become collected while another live player is within 5 studs and closer than you. The game doesn't identify the winner, so these estimates can miss races or count an unrelated disappearance.
 
+## Detailed session log
+
+Recording starts when the script loads and continues across rounds. After a few rounds, go to **Menu → Logs → Save session log**. Attach the resulting `CoinPuller-session-<timestamp>.json` from your executor's workspace. Saving again updates the same file for this session. **Copy session log** copies JSON instead. These buttons appear only when the corresponding function is available. If WindUI fails, `getgenv().CoinPullerLog()` returns the JSON string.
+
+The log stays local. Nothing is uploaded automatically. Export before reloading or leaving. The recording holds the latest 16,000 events in memory. The Logs tab and `droppedEvents` show whether the beginning was trimmed.
+
+- Each event has a round number and elapsed milliseconds. Coin numbers are local to the session. The recorder includes in-game positions, timing and farm settings. It omits player names, account IDs and chat.
+- Plans record target choice, route reason, alternatives scored, rival arrival estimates and planning time. Nearby skips record the reason when it changes. Target changes include distance, direction and time spent on the previous target.
+- Pickup attempts and bag updates are separate. A single compatible attempt in the previous two seconds can produce a possible coin and estimated delay. Multiple candidates remain unattributed. A disappearance is evidence about timing, not proof of who collected the coin.
+- Samples every two active seconds and round totals include travel, waiting, pickup time, distance, observed speed, coins/min, retries and estimated losses. Position gaps, stalls and clearance recovery have separate events.
+
+Run `lune run tests/session.luau` to check the recorder and export format offline.
+
 ## Farm and settings
 
 - **Collect coins** starts or pauses movement. The status shows the bag once the game reports a pickup.
