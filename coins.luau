@@ -311,6 +311,8 @@ local under = flag("Under", false)
 local configuredRadius = numberOption("MurdererDistance", 8)
 local radius = if configuredRadius == 0 then 0 else math.clamp(math.round(configuredRadius), 5, 10)
 local autoPrestige, autoChristmas = flag("AutoPrestige", false), flag("AutoChristmas", false)
+local autoBuyTiers, autoBuyFinal = flag("AutoBuyTiers", false), flag("AutoBuyFinal", false)
+local keepTokens = math.clamp(math.floor(numberOption("KeepTokens", 0)), 0, 10000)
 local running, enabled = true, flag("AutoStart", true)
 local barX = math.clamp(numberOption("BarX", 0.5), 0, 1)
 local barY = math.clamp(numberOption("BarY", 0), 0, 1)
@@ -401,7 +403,16 @@ local function createLog()
 		serial += 1
 	end
 	local function settings(): Event
-		return { speed = speed, enabled = enabled, avoidRivals = avoidRivals, under = under, murdererDistance = radius }
+		return {
+			speed = speed,
+			enabled = enabled,
+			avoidRivals = avoidRivals,
+			under = under,
+			murdererDistance = radius,
+			autoBuyTiers = autoBuyTiers,
+			autoBuyFinal = autoBuyFinal,
+			keepTokens = keepTokens,
+		}
 	end
 	local previous = settings()
 	local function changed()
@@ -728,6 +739,9 @@ local function savePrefs()
 		MurdererDistance = radius,
 		AutoPrestige = autoPrestige,
 		AutoChristmas = autoChristmas,
+		AutoBuyTiers = autoBuyTiers,
+		AutoBuyFinal = autoBuyFinal,
+		KeepTokens = keepTokens,
 		BarX = barX,
 		BarY = barY,
 	}
@@ -1123,7 +1137,7 @@ local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
 	return selected, "Collecting"
 end
 
--- Only request earned rewards. Server updates are the source of truth.
+-- Prestige and Christmas rewards. Only server updates change balances and tiers.
 local prestigeAfter = 0
 local function checkPrestige(): string
 	local gui = player:FindFirstChildOfClass("PlayerGui")
@@ -1148,6 +1162,113 @@ local function checkPrestige(): string
 	return "Waiting for eligibility"
 end
 
+-- CHRISTMAS BUYER START
+type Purchase = {
+	event: string,
+	tier: number,
+	balance: number,
+	lowest: number,
+	spent: number,
+	tiers: number,
+	sent: number,
+}
+local TIER_WAIT = 10 -- seconds to let the tier catch up after the tokens are gone
+local REJECT_WAIT = 30 -- seconds without any change before a purchase counts as refused
+local MAX_REFUSED = 3
+local pendingPurchase: Purchase? = nil
+local refused = 0
+-- Tiers paid for that the game's local profile hasn't shown yet.
+local boughtTier: { [string]: number } = {}
+
+local function whole(value: unknown): number?
+	local n = tonumber(value)
+	return if n and n >= 0 and n < math.huge and n % 1 == 0 then n else nil
+end
+
+local function buyPass(
+	title: string,
+	actions: Instance,
+	balance: number,
+	tier: number,
+	total: number,
+	tierPrice: number?,
+	finalPrice: number?
+): string
+	local now = os.clock()
+	local prefix = `Tier {tier}/{total} · {balance} tokens`
+	local pending = pendingPurchase
+	if pending and pending.event == title then
+		-- The pass and wallet can replicate separately, and the profile's tier may not
+		-- update at all. Coins earned meanwhile can hide the drop, so remember the lowest balance.
+		pending.lowest = math.min(pending.lowest, balance)
+		local waited = now - pending.sent
+		local paid = pending.balance - pending.lowest >= pending.spent / 2
+		local tierShown = tier >= pending.tier + pending.tiers
+		if paid and (tierShown or waited >= TIER_WAIT) then
+			if not tierShown then
+				boughtTier[title] = pending.tier + pending.tiers
+			end
+			log.emit("purchase_update", { tiers = pending.tiers, cost = pending.spent, tier = tier, balance = balance })
+			pendingPurchase, refused = nil, 0
+			return prefix .. (if pending.tiers > 0 then " · Tiers unlocked" else " · Tokens spent")
+		end
+		-- Only retry when neither side moved, so a slow update can't cause a second purchase.
+		if waited >= REJECT_WAIT and not paid and tier == pending.tier then
+			log.emit("purchase_refused", { tiers = pending.tiers, cost = pending.spent, tier = tier, balance = balance })
+			pendingPurchase = nil
+			refused += 1
+			return prefix .. " · Purchase didn't go through"
+		end
+		return prefix .. (if waited < TIER_WAIT then " · Confirming" else " · Waiting for purchase update")
+	end
+	if refused >= MAX_REFUSED then
+		return prefix .. " · Buying paused, switch it off and on to retry"
+	end
+
+	local final = tier == total
+	if (final and not autoBuyFinal) or (not final and not autoBuyTiers) then
+		return prefix .. (if final then " · Pass complete" else " · Finish pass first")
+	end
+	local price = if final then finalPrice else tierPrice
+	if not price or price <= 0 then
+		return prefix .. " · Price unavailable"
+	end
+	if not final and price > 600 then
+		return prefix .. " · Tier price above 600"
+	end
+	local affordable = math.floor((balance - keepTokens) / price)
+	if affordable < 1 then
+		return prefix .. ` · Need {price + keepTokens - balance} more`
+	end
+
+	local name = if final then "BuyBattlePassFinalReward" else "BuyBattlePassTiers"
+	local remote = actions:FindFirstChild(name)
+	if not remote or not remote:IsA("RemoteEvent") then
+		return prefix .. " · Purchase unavailable"
+	end
+	local tiers = if final then 0 else math.min(affordable, total - tier)
+	local spent = price * math.max(1, tiers)
+	pendingPurchase = {
+		event = title,
+		tier = tier,
+		balance = balance,
+		lowest = balance,
+		spent = spent,
+		tiers = tiers,
+		sent = now,
+	}
+	log.emit(
+		"purchase_request",
+		{ item = if final then "final" else "tiers", tiers = tiers, cost = spent, balance = balance, tier = tier }
+	)
+	if final then
+		remote:FireServer()
+	else
+		remote:FireServer(tiers)
+	end
+	return prefix .. ` · Spending {spent}`
+end
+
 local claimAfter: { [string]: number } = {}
 local function checkChristmas(): string
 	local services = ReplicatedStorage:FindFirstChild("SharedServices")
@@ -1166,24 +1287,47 @@ local function checkChristmas(): string
 	then
 		return "No Christmas event"
 	end
-	local profile = require(data)[title]
+	local profiles = require(data)
+	local profile = profiles[title]
 	local rules = event.EventStartInfo
 	local events = remotes and remotes:FindFirstChild("Events")
 	local actions = events and events:FindFirstChild(title .. "Remotes")
 	if not actions or not rules or type(profile) ~= "table" then
 		return "Waiting for event data"
 	end
-	if not running or not autoChristmas then
+	if not running or not (autoChristmas or autoBuyTiers or autoBuyFinal) then
 		return "Off"
 	end
 	local pass = rules.BattlePass
-	local tier = tonumber(profile.CurrentTier) or 0
+	local tier = math.max(tonumber(profile.CurrentTier) or 0, boughtTier[title] or 0)
+	local purchaseStatus: string? = nil
+	if autoBuyTiers or autoBuyFinal then
+		local currency = rules.CurrencyName
+		local owned = profiles.Materials and profiles.Materials.Owned
+		local balance = if type(owned) == "table" then whole(owned[currency]) else nil
+		local total = pass and whole(pass.TotalTiers)
+		local token = if type(currency) == "string" then currency:lower() else ""
+		if not (token:find("snowflake", 1, true) or token:find("token", 1, true)) then
+			purchaseStatus = "Unknown event currency · Buying paused"
+		elseif not balance or not total or total < 1 or not whole(profile.CurrentTier) or tier > total then
+			purchaseStatus = "Waiting for token balance and tier data"
+		else
+			purchaseStatus =
+				buyPass(title, actions, balance, tier, total, whole(pass.TierCost), whole(pass.FinalRewardCost))
+		end
+	end
 	local claimed = profile.ClaimedRewards
 	local claim = actions:FindFirstChild("ClaimBattlePassReward")
 	local nextTier: number? = nil
 	local rewardKey: (number | string)? = nil
 	local now = os.clock()
-	if pass and type(pass.Rewards) == "table" and claim and claim:IsA("RemoteEvent") then
+	if
+		(autoChristmas or autoBuyTiers)
+		and pass
+		and type(pass.Rewards) == "table"
+		and claim
+		and claim:IsA("RemoteEvent")
+	then
 		for key in pass.Rewards do
 			local n = tonumber(key)
 			if not n or n < 1 or n > tier or n >= (tonumber(pass.TotalTiers) or 0) then
@@ -1202,7 +1346,7 @@ local function checkChristmas(): string
 		if nextTier and rewardKey then
 			claimAfter[title .. "/" .. nextTier] = now + 60
 			claim:FireServer(rewardKey)
-			return `Requested tier {nextTier}`
+			return purchaseStatus or `Claim requested for tier {nextTier}`
 		end
 	end
 	local required = rules.Gifting and tonumber(rules.Gifting.RewardRequiredAmount)
@@ -1211,7 +1355,8 @@ local function checkChristmas(): string
 	local gift = actions:FindFirstChild("ClaimGiftReward")
 	local giftKey = title .. "/gift/" .. redeemed
 	if
-		required
+		autoChristmas
+		and required
 		and required > 0
 		and given >= (redeemed + 1) * required
 		and player:GetAttribute("Authenticated") == true
@@ -1221,10 +1366,12 @@ local function checkChristmas(): string
 	then
 		claimAfter[giftKey] = now + 60
 		gift:FireServer()
-		return "Gift reward requested"
+		return purchaseStatus or "Gift reward requested"
 	end
-	return `Checking earned rewards  ·  Tier {tier}`
+	return purchaseStatus or `Checking earned rewards  ·  Tier {tier}`
 end
+
+-- CHRISTMAS BUYER END
 
 -- Only change collisions during an active glide. Remember each part's own flag.
 local movingRoot: BasePart? = nil
@@ -1618,6 +1765,7 @@ local function buildMenu()
 		SideBarWidth = 136,
 		ElementsRadius = 11,
 		HideSearchBar = true,
+		ScrollBarEnabled = true,
 		OpenButton = { Enabled = false },
 	})
 	if not running then
@@ -1718,21 +1866,52 @@ local function buildMenu()
 		end,
 	})
 	rewardStatus = rewards:Paragraph({ Title = "Rewards", Desc = rewardSummary })
+	rewards:Slider({
+		Title = "Keep tokens",
+		Desc = "Minimum balance",
+		Step = 100,
+		Width = 110,
+		Value = { Min = 0, Max = 10000, Default = keepTokens },
+		Callback = function(value: number)
+			keepTokens = math.clamp(math.floor(value), 0, 10000)
+			savePrefs()
+		end,
+	})
+	rewards:Toggle({
+		Title = "Auto-buy tiers",
+		Value = autoBuyTiers,
+		Desc = "Buy and claim · 600 tokens max per tier",
+		Callback = function(value: boolean)
+			autoBuyTiers = value
+			refused = 0
+			savePrefs()
+		end,
+	})
+	rewards:Toggle({
+		Title = "Repeat final reward",
+		Value = autoBuyFinal,
+		Desc = "Rebuy at the listed price after the pass.",
+		Callback = function(value: boolean)
+			autoBuyFinal = value
+			refused = 0
+			savePrefs()
+		end,
+	})
+	rewards:Toggle({
+		Title = "Claim Christmas rewards",
+		Value = autoChristmas,
+		Desc = "Collect unlocked tiers and gifts.",
+		Callback = function(value: boolean)
+			autoChristmas = value
+			savePrefs()
+		end,
+	})
 	rewards:Toggle({
 		Title = "Auto prestige",
 		Value = autoPrestige,
 		Desc = "Prestige when eligible. This resets your level.",
 		Callback = function(value: boolean)
 			autoPrestige = value
-			savePrefs()
-		end,
-	})
-	rewards:Toggle({
-		Title = "Christmas rewards",
-		Value = autoChristmas,
-		Desc = "Claim earned tiers and gifts. No purchases.",
-		Callback = function(value: boolean)
-			autoChristmas = value
 			savePrefs()
 		end,
 	})
@@ -1798,7 +1977,7 @@ task.spawn(function()
 	while running do
 		local prestige = if autoPrestige then checkPrestige() else "Prestige off"
 		local christmas = "Christmas off"
-		if autoChristmas then
+		if autoChristmas or autoBuyTiers or autoBuyFinal then
 			local ok, result = pcall(checkChristmas)
 			christmas = if ok then result else "Event data unavailable"
 			if not ok and not string.find(rewardSummary, christmas, 1, true) then

@@ -41,10 +41,15 @@ Run `lune run tests/session.luau` to check the recorder and export format offlin
 
 ## Rewards
 
-Both switches start off on first use. Your choices persist, including auto prestige. They work independently of the farm.
+All switches start off on first use. Your choices persist, including auto prestige. They work independently of the farm.
 
 - **Auto prestige** requests prestige when the game shows the prestige prompt. Prestiging resets your level.
-- **Christmas rewards** requests earned Christmas pass tiers and gifting rewards. It does not buy tiers, boxes or the final reward. Requests depend on the current event and game data. The game decides whether they succeed.
+- **Auto-buy tiers** spends event tokens on Christmas pass tiers and claims what they unlock. It never uses Robux and won't buy a tier that costs more than 600 tokens.
+- **Repeat final reward** keeps buying the final reward at its listed price once the pass is complete.
+- **Keep tokens** is the balance that buying never goes below.
+- **Claim Christmas rewards** claims unlocked tiers and gifting rewards without buying anything.
+
+A purchase is only sent again after the previous one is settled. After three refused purchases, buying pauses until you switch it off and on. Everything depends on the current event and game data, and the game decides whether a request succeeds.
 
 ## Startup settings
 
@@ -59,8 +64,15 @@ getgenv().CoinPullerConfig = {
     MurdererDistance = 8,
     Under = false,
     AutoStart = true,
+    AutoBuyTiers = false,
+    AutoBuyFinal = false,
+    KeepTokens = 0,
 }
 ```
+
+## Tests
+
+Run `lune run tests/christmas.luau` for pass purchases and `lune run tests/session.luau` for session logs.
 
 ## Planner comparison
 
