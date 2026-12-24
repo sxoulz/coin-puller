@@ -36,7 +36,7 @@ speed = now()
 assert(speed == 40 and select(4, now()) == 10000, "limits were skipped")
 
 -- The menu changes something the dashboard hasn't seen: it is reported, and an older file doesn't undo it.
-synced.sent = synced.values()
+synced.sent, synced.fresh = synced.values(), false
 assert(not synced.changed())
 env.speed = 25
 local moved = luau.load(block .. "\nreturn synced", { environment = env })

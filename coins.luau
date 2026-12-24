@@ -2399,7 +2399,7 @@ connect(gui.Destroying, stop)
 -- Optional. The dashboard's launcher writes the settings chosen there to this file,
 -- so accounts can share them. Changes made in the menu are reported back.
 type Values = { [string]: any }
-local synced = { rev = 0, sent = nil :: Values?, controls = {} :: Values }
+local synced = { rev = 0, sent = nil :: Values?, fresh = false, controls = {} :: Values }
 do
 	local file = "CoinPuller-settings.json"
 	local set: { [string]: (any) -> () } = {
@@ -2459,8 +2459,11 @@ do
 			AutoPrestige = autoPrestige,
 		}
 	end
-	-- Whether the menu changed something the dashboard hasn't seen.
+	-- Whether the menu changed something, or a file arrived, that the dashboard hasn't heard about.
 	function synced.changed(): boolean
+		if synced.fresh then
+			return true
+		end
 		for key, value in synced.values() do
 			if synced.sent and synced.sent[key] ~= value then
 				return true
@@ -2481,7 +2484,7 @@ do
 		if data.rev == synced.rev then
 			return
 		end
-		synced.rev = data.rev
+		synced.rev, synced.fresh = data.rev, true
 		local before, sent = synced.values(), synced.sent
 		local touched = false
 		for key, value in data.values do
@@ -2868,7 +2871,7 @@ if dashboard.on then
 		local sent, state, looked = 0, "", 0
 		while running and dashboard.on and not dashboard.closed do
 			local now = os.clock()
-			if now - looked >= 2 then
+			if now - looked >= 1 then
 				looked = now
 				synced.read()
 			end
@@ -2877,7 +2880,7 @@ if dashboard.on then
 				sent, state = now, lastState
 				local live = report()
 				if dashboard.post({ live = live }) then
-					synced.sent = live.settings.values
+					synced.sent, synced.fresh = live.settings.values, synced.rev ~= live.settings.rev
 					dashboard.flush()
 				elseif dashboard.on then
 					task.wait(20)
