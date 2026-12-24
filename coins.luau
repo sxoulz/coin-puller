@@ -344,6 +344,7 @@ local finalBought = if type(prefs.FinalBought) == "string" then prefs.FinalBough
 local autoClose = flag("AutoClosePopups", true)
 local keepTokens = math.clamp(math.floor(numberOption("KeepTokens", 0)), 0, 10000)
 local running, enabled = true, flag("AutoStart", true)
+local economy = flag("LowPower", config.DashboardSlot == 1 or config.DashboardSlot == 2)
 local barX = math.clamp(numberOption("BarX", 0.5), 0, 1)
 local barY = math.clamp(numberOption("BarY", 0), 0, 1)
 local pendingSave = false
@@ -530,7 +531,7 @@ type Result = {
 	version: string,
 	early: boolean?,
 }
-local VERSION = "24 Dec g"
+local VERSION = "24 Dec h"
 local MAX_RESULTS = 500
 local historyFile = `CoinPuller-history-{player.UserId}.json`
 local history: { Result } = {}
@@ -1160,6 +1161,7 @@ local function savePrefs()
 		version = 2,
 		Speed = speed,
 		AutoStart = enabled,
+		LowPower = economy,
 		AvoidRivals = avoidRivals,
 		EarlyGrab = earlyGrab,
 		Under = under,
@@ -2310,11 +2312,48 @@ local function show(state: string)
 	end
 end
 
+-- POWER BEGIN
+local function powerControl()
+	local hidden = false
+	local previous: number? = nil
+	return function(active: boolean)
+		if active ~= hidden then
+			if pcall(function()
+				RunService:Set3dRenderingEnabled(not active)
+			end) then
+				hidden = active
+			else
+				warn("Coin puller could not change 3D rendering")
+			end
+		end
+		-- Never change a cap we cannot read back and restore.
+		if active and previous == nil and type(env.getfpscap) == "function" and type(env.setfpscap) == "function" then
+			local ok, cap = pcall(env.getfpscap)
+			if ok and type(cap) == "number" and cap < math.huge and (cap == 0 or cap > 30) then
+				if pcall(env.setfpscap, 30) then
+					previous = cap
+				else
+					warn("Coin puller could not lower the frame cap")
+				end
+			end
+		elseif not active and previous ~= nil then
+			if pcall(env.setfpscap, previous) then
+				previous = nil
+			else
+				warn("Coin puller could not restore the frame cap")
+			end
+		end
+	end
+end
+-- POWER END
+local applyPower = powerControl()
+
 local function setEnabled(value: boolean)
 	if not running or enabled == value then
 		return
 	end
 	enabled = value
+	applyPower(enabled and economy)
 	if not enabled then
 		release()
 	end
@@ -2334,6 +2373,7 @@ local function stop()
 		return
 	end
 	running = false
+	applyPower(false)
 	log.emit("stop", log.snapshot())
 	if dashboard.on and not dashboard.closed then
 		task.spawn(dashboard.post, { live = { state = "Stopped", stopped = true } })
@@ -2354,6 +2394,125 @@ local function stop()
 end
 shared_.CoinPullerStop = stop
 connect(gui.Destroying, stop)
+
+-- SETTINGS SYNC START
+-- Optional. The dashboard's launcher writes the settings chosen there to this file,
+-- so accounts can share them. Changes made in the menu are reported back.
+type Values = { [string]: any }
+local synced = { rev = 0, sent = nil :: Values?, controls = {} :: Values }
+do
+	local file = "CoinPuller-settings.json"
+	local set: { [string]: (any) -> () } = {
+		Speed = function(value)
+			speed = clampSpeed(value)
+		end,
+		LowPower = function(value)
+			economy = value
+			applyPower(enabled and economy)
+		end,
+		AvoidRivals = function(value)
+			avoidRivals = value
+		end,
+		EarlyGrab = function(value)
+			earlyGrab = value
+			earlyRefused, earlyWorks, earlyFails, earlyStreak = false, 0, 0, 0
+		end,
+		Under = function(value)
+			release()
+			under = value
+		end,
+		MurdererDistance = function(value)
+			radius = if value == 0 then 0 else math.clamp(math.round(value), 5, 10)
+		end,
+		AutoBuyTiers = function(value)
+			autoBuyTiers, refused = value, 0
+		end,
+		AutoBuyFinal = function(value)
+			autoBuyFinal, refused = value, 0
+		end,
+		KeepTokens = function(value)
+			keepTokens = math.clamp(math.floor(value), 0, 10000)
+		end,
+		AutoChristmas = function(value)
+			autoChristmas = value
+		end,
+		AutoClosePopups = function(value)
+			autoClose = value
+		end,
+		AutoPrestige = function(value)
+			autoPrestige = value
+		end,
+	}
+	function synced.values(): Values
+		return {
+			Speed = speed,
+			LowPower = economy,
+			AvoidRivals = avoidRivals,
+			EarlyGrab = earlyGrab,
+			Under = under,
+			MurdererDistance = radius,
+			AutoBuyTiers = autoBuyTiers,
+			AutoBuyFinal = autoBuyFinal,
+			KeepTokens = keepTokens,
+			AutoChristmas = autoChristmas,
+			AutoClosePopups = autoClose,
+			AutoPrestige = autoPrestige,
+		}
+	end
+	-- Whether the menu changed something the dashboard hasn't seen.
+	function synced.changed(): boolean
+		for key, value in synced.values() do
+			if synced.sent and synced.sent[key] ~= value then
+				return true
+			end
+		end
+		return false
+	end
+	function synced.read()
+		if not diskEnabled or type(env.isfile) ~= "function" then
+			return
+		end
+		local ok, data = pcall(function(): any
+			return if env.isfile(file) then http:JSONDecode(env.readfile(file)) else nil
+		end)
+		if not ok or type(data) ~= "table" or type(data.values) ~= "table" or type(data.rev) ~= "number" then
+			return
+		end
+		if data.rev == synced.rev then
+			return
+		end
+		synced.rev = data.rev
+		local before, sent = synced.values(), synced.sent
+		local touched = false
+		for key, value in data.values do
+			local current = before[key]
+			-- A menu change that wasn't reported yet is newer than this file.
+			if current ~= value and type(current) == type(value) and value == value and (not sent or sent[key] == current) then
+				set[key](value)
+				touched = true
+				local control = synced.controls[key]
+				if control then
+					pcall(function()
+						if key == "MurdererDistance" then
+							control:Select(if radius == 0 then "Off" else `{radius} studs`)
+						elseif type(value) == "boolean" then
+							control:Set(value, false)
+						else
+							control:Set(value)
+						end
+					end)
+				end
+				if sent then
+					sent[key] = synced.values()[key]
+				end
+			end
+		end
+		if touched then
+			savePrefs()
+		end
+	end
+end
+-- SETTINGS SYNC END
 
 local function buildMenu()
 	local url = "https://raw.githubusercontent.com/sxoulz/coin-puller/refs/heads/main/vendor/WindUI.lua"
@@ -2427,7 +2586,7 @@ local function buildMenu()
 		logs:Paragraph({ Title = "Manual export", Desc = "Get the JSON with getgenv().CoinPullerLog()" })
 	end
 	farmToggle = farm:Toggle({ Title = "Collect coins", Value = enabled, Callback = setEnabled })
-	farm:Slider({
+	synced.controls.Speed = farm:Slider({
 		Title = "Speed",
 		Desc = "Studs per second",
 		Step = 1,
@@ -2459,7 +2618,19 @@ local function buildMenu()
 			end,
 		})
 	end
-	settings:Toggle({
+	synced.controls.LowPower = settings:Toggle({
+		Title = "Low power",
+		Desc = "Hide the 3D world and limit FPS to 30 where supported. Pause to see the world again.",
+		Value = economy,
+		Callback = function(value: boolean)
+			if running and value ~= economy then
+				economy = value
+				applyPower(enabled and economy)
+				savePrefs()
+			end
+		end,
+	})
+	synced.controls.AvoidRivals = settings:Toggle({
 		Title = "Avoid rivals",
 		Desc = "Skip races another player is likely to win.",
 		Value = avoidRivals,
@@ -2468,7 +2639,7 @@ local function buildMenu()
 			savePrefs()
 		end,
 	})
-	settings:Toggle({
+	synced.controls.EarlyGrab = settings:Toggle({
 		Title = "Early grab",
 		Desc = "Touch coins just before reaching them and keep moving.",
 		Value = earlyGrab,
@@ -2478,7 +2649,7 @@ local function buildMenu()
 			savePrefs()
 		end,
 	})
-	settings:Toggle({
+	synced.controls.Under = settings:Toggle({
 		Title = "Under the floor",
 		Desc = "Travel 2.5 studs below the coins.",
 		Value = under,
@@ -2490,7 +2661,7 @@ local function buildMenu()
 			savePrefs()
 		end,
 	})
-	settings:Dropdown({
+	synced.controls.MurdererDistance = settings:Dropdown({
 		Title = "Avoid murderer",
 		Desc = "Minimum distance",
 		MenuWidth = 128,
@@ -2503,7 +2674,7 @@ local function buildMenu()
 		end,
 	})
 	rewardStatus = rewards:Paragraph({ Title = "Rewards", Desc = rewardSummary })
-	rewards:Slider({
+	synced.controls.KeepTokens = rewards:Slider({
 		Title = "Keep tokens",
 		Desc = "Minimum balance",
 		Step = 100,
@@ -2514,7 +2685,7 @@ local function buildMenu()
 			savePrefs()
 		end,
 	})
-	rewards:Toggle({
+	synced.controls.AutoBuyTiers = rewards:Toggle({
 		Title = "Auto-buy tiers",
 		Value = autoBuyTiers,
 		Desc = "Buys and claims every tier, then the final reward once.",
@@ -2524,7 +2695,7 @@ local function buildMenu()
 			savePrefs()
 		end,
 	})
-	rewards:Toggle({
+	synced.controls.AutoBuyFinal = rewards:Toggle({
 		Title = "Repeat final reward",
 		Value = autoBuyFinal,
 		Desc = "Keeps buying it again. This keeps spending tokens.",
@@ -2534,7 +2705,7 @@ local function buildMenu()
 			savePrefs()
 		end,
 	})
-	rewards:Toggle({
+	synced.controls.AutoChristmas = rewards:Toggle({
 		Title = "Claim Christmas rewards",
 		Value = autoChristmas,
 		Desc = "Collect unlocked tiers and gifts.",
@@ -2543,7 +2714,7 @@ local function buildMenu()
 			savePrefs()
 		end,
 	})
-	rewards:Toggle({
+	synced.controls.AutoClosePopups = rewards:Toggle({
 		Title = "Close reward popups",
 		Value = autoClose,
 		Desc = "Presses Claim on item popups for you.",
@@ -2552,7 +2723,7 @@ local function buildMenu()
 			savePrefs()
 		end,
 	})
-	rewards:Toggle({
+	synced.controls.AutoPrestige = rewards:Toggle({
 		Title = "Auto prestige",
 		Value = autoPrestige,
 		Desc = "Prestige when eligible. This resets your level.",
@@ -2574,6 +2745,7 @@ local function buildMenu()
 	menu:OnDestroy(function()
 		if window == menu then
 			window = nil
+			synced.controls = {}
 			stop()
 		end
 	end)
@@ -2647,6 +2819,7 @@ end)
 
 -- Status for the dashboard: every 5 seconds in a round, every 20 between rounds.
 if dashboard.on then
+	synced.read()
 	local function report(): Report
 		local count, size = 0, 0
 		for _, bag in bags do
@@ -2665,6 +2838,7 @@ if dashboard.on then
 			players = #Players:GetPlayers(),
 			speed = speed,
 			version = VERSION,
+			settings = { rev = synced.rev, values = synced.values() },
 		}
 		local pass = dashboard.pass
 		if pass then
@@ -2691,13 +2865,19 @@ if dashboard.on then
 		if #history > 0 then
 			dashboard.post({ rounds = history })
 		end
-		local sent, state = 0, ""
+		local sent, state, looked = 0, "", 0
 		while running and dashboard.on and not dashboard.closed do
 			local now = os.clock()
+			if now - looked >= 2 then
+				looked = now
+				synced.read()
+			end
 			local wait = if roundOn and not died then 5 else 20
-			if now - sent >= wait or (lastState ~= state and now - sent >= 2) then
+			if now - sent >= wait or ((lastState ~= state or synced.changed()) and now - sent >= 2) then
 				sent, state = now, lastState
-				if dashboard.post({ live = report() }) then
+				local live = report()
+				if dashboard.post({ live = live }) then
+					synced.sent = live.settings.values
 					dashboard.flush()
 				elseif dashboard.on then
 					task.wait(20)
@@ -3018,3 +3198,4 @@ local function update(step: number)
 end
 
 connect(RunService.Heartbeat, update)
+applyPower(running and enabled and economy)

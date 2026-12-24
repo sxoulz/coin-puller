@@ -61,6 +61,8 @@ A purchase is only sent again after the previous one is settled. After three ref
 
 The script saves changes and bar position in a per-player JSON file when local file access works. Otherwise it keeps preferences for the current session. Finished rounds are saved separately.
 
+**Settings → Low power** defaults on for dashboard launches and off for manual launches. While collecting is enabled, it tries to hide the 3D world and cap the client at 30 FPS. The menu stays visible. Pause, stop, or turn the setting off to restore the view and previous cap. Each feature depends on client support. A lower cap stays unchanged. This does not edit emulator settings.
+
 Optional values above the loader override saved preferences each time you run it. Use `AutoStart = false` to start paused or `MurdererDistance = 0` to disable the distance check.
 
 ```lua
@@ -79,7 +81,7 @@ getgenv().CoinPullerConfig = {
 
 ## Dashboard (optional)
 
-Off unless you set it up. With a `CoinPuller-dashboard.json` file containing `url` and `key` in your executor's workspace, the script sends its status, finished rounds, tier purchases and disconnects to that address. It never sends your name, user ID or server. Accounts are only numbered. If the address can't be reached, collecting carries on and rounds are sent later.
+Off unless you set it up. With a `CoinPuller-dashboard.json` file containing `url` and `key` in your executor's workspace, the script sends its status, finished rounds, tier purchases and disconnects to that address. It also sends the farm settings, and applies the ones in `CoinPuller-settings.json` when the launcher puts that file in the workspace. It never sends your name, user ID or server. Accounts are only numbered. If the address can't be reached, collecting carries on and rounds are sent later.
 
 A launcher can supply `CoinPullerConfig.OnServerTrouble`. It receives `fling` for a strong velocity spike with matching movement or spin, or `early_deaths` after three consecutive played rounds with deaths in the first 30 seconds. The script skips round cleanup and logs the evidence locally. The launcher decides whether to rejoin.
 
