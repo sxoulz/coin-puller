@@ -40,6 +40,18 @@ local function checkRoutes()
 	rival.pos = point(1.5, 0)
 	assert(choose({ me, rival }, coinsAt(2, 20), 2) == 1, "walked past a contested pickup within two studs")
 	assert(choose({ me }, coinsAt(4, 20), 2) == 1, "kept a distant destination over a close pickup")
+	local function at(...)
+		local coins = {}
+		for key, pos in { ... } do
+			table.insert(coins, { key = key, pos = pos })
+		end
+		return coins
+	end
+	assert(choose({ me }, at(point(60, 0), point(20, 6)), 1) == 2, "ran past a coin beside the route")
+	assert(choose({ me }, at(point(60, 0), point(30, 2), point(12, 5)), 1) == 3, "should take the closest one first")
+	assert(choose({ me }, at(point(60, 0), point(-25, 0)), 1) == 1, "turned around for a coin behind")
+	rival.pos, rival.dir = point(20, 7), point(0, -1)
+	assert(choose({ me, rival }, at(point(60, 0), point(20, 6)), 1) == 1, "detoured for a coin a rival is about to take")
 	assert(choose({ me }, coinsAt(0, 7), 2) == 1, "skipped the coin at the current position")
 end
 if not process.args[1] then

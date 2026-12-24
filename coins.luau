@@ -107,6 +107,23 @@ local function beatsMe(rival: Runner, goal: Point, mine: number, committed: bool
 	return eta < mine or rival.id < myId
 end
 
+-- A coin close to the line we're travelling costs almost nothing extra, so take it first.
+local DETOUR = 20 -- most extra studs worth walking for one more coin
+local function onTheWay<K>(me: Runner, coins: { Coin<K> }, free: { { index: number, eta: number } }, goal: number): number
+	local whole = distance(me.pos, coins[goal].pos)
+	-- On a short trip only a small detour makes sense, so it never turns back for nothing.
+	local limit = math.min(DETOUR, whole / 2)
+	local pick, nearest = goal, whole
+	for _, option in free do
+		local pos = coins[option.index].pos
+		local first = option.eta * me.speed
+		if option.index ~= goal and first < nearest and first + distance(pos, coins[goal].pos) - whole <= limit then
+			pick, nearest = option.index, first
+		end
+	end
+	return pick
+end
+
 -- Keep the current route unless it disappears, becomes unsafe or is a losing race.
 type Evaluation<K> = { rival: { [K]: number }, scores: { [K]: number } }
 local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?, evaluation: Evaluation<K>?): (K?, string)
@@ -115,6 +132,7 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?, e
 	local free: { Option }, contested: { Option } = {}, {}
 	local order: { Option } = {}
 	local keepDistance, closestFree = math.huge, math.huge
+	local keepIndex = 0
 	local close: K? = nil
 	local closest = math.huge
 	for c, coin in coins do
@@ -132,7 +150,7 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?, e
 		end
 		if choices == free then
 			if coin.key == current then
-				keepDistance = d
+				keepDistance, keepIndex = d, c
 			end
 			closestFree = math.min(closestFree, d)
 		end
@@ -150,7 +168,8 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?, e
 		return close, "pickup_radius"
 	end
 	if keepDistance < math.huge and (closestFree > CLOSE_RADIUS or keepDistance <= 1.75 * closestFree) then
-		return current, "keep_route"
+		local stop = onTheWay(me, coins, free, keepIndex)
+		return coins[stop].key, if stop == keepIndex then "keep_route" else "on_the_way"
 	end
 
 	-- When boxed in, exclude each rival's most likely first stop, not every coin near them.
@@ -207,7 +226,7 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?, e
 	end
 
 	-- Let nearby clusters break a close race. Don't cross the map for a future pickup.
-	local bestKey, bestScore = coins[options[1].index].key, -math.huge
+	local bestIndex, bestScore = options[1].index, -math.huge
 	for i = 1, math.min(CANDIDATES, #options) do
 		local option = options[i]
 		local delay = option.eta - options[1].eta
@@ -219,10 +238,11 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?, e
 			evaluation.scores[coins[option.index].key] = score
 		end
 		if score > bestScore then
-			bestKey, bestScore = coins[option.index].key, score
+			bestIndex, bestScore = option.index, score
 		end
 	end
-	return bestKey, "forecast"
+	local stop = onTheWay(me, coins, options, bestIndex)
+	return coins[stop].key, if stop == bestIndex then "forecast" else "on_the_way"
 end
 -- PLANNER END
 
@@ -316,6 +336,9 @@ local configuredRadius = numberOption("MurdererDistance", 8)
 local radius = if configuredRadius == 0 then 0 else math.clamp(math.round(configuredRadius), 5, 10)
 local autoPrestige, autoChristmas = flag("AutoPrestige", false), flag("AutoChristmas", false)
 local autoBuyTiers, autoBuyFinal = flag("AutoBuyTiers", false), flag("AutoBuyFinal", false)
+-- The event whose final reward auto-buy already bought once.
+local finalBought = if type(prefs.FinalBought) == "string" then prefs.FinalBought else ""
+local autoClose = flag("AutoClosePopups", true)
 local keepTokens = math.clamp(math.floor(numberOption("KeepTokens", 0)), 0, 10000)
 local running, enabled = true, flag("AutoStart", true)
 local barX = math.clamp(numberOption("BarX", 0.5), 0, 1)
@@ -345,6 +368,8 @@ local skipUntil: { [BasePart]: number } = {}
 local retry: { [BasePart]: boolean } = {}
 local scanOrigin: Vector3? = nil
 local freshCoin = false
+local rivalCount = 0
+local lastReason = ""
 local bags: { [string]: { count: number, max: number } } = {}
 local roles: { [any]: any } = {}
 local roundOn, died = false, false
@@ -353,7 +378,7 @@ local bagVersion = 0
 
 -- Round counters use reported bag changes, never local touch attempts.
 local function newStats()
-	return { coins = 0, seconds = 0, losses = 0, dropped = 0 }
+	return { coins = 0, seconds = 0, losses = 0, dropped = 0, rivalSeconds = 0 }
 end
 local stats = newStats()
 local previousRound: typeof(stats)? = nil
@@ -389,9 +414,10 @@ type Result = {
 	speed: number,
 	under: boolean,
 	rivals: boolean,
+	against: number?, -- average number of other players collecting
 	version: string,
 }
-local VERSION = "24 Dec b"
+local VERSION = "24 Dec c"
 local MAX_RESULTS = 500
 local historyFile = `CoinPuller-history-{player.UserId}.json`
 local history: { Result } = {}
@@ -427,6 +453,7 @@ local function remember(round: typeof(stats))
 		speed = speed,
 		under = under,
 		rivals = avoidRivals,
+		against = math.round(10 * round.rivalSeconds / round.seconds) / 10,
 		version = VERSION,
 	})
 	while #history > MAX_RESULTS do
@@ -454,6 +481,19 @@ local function average(first: number, map: string?): (number, number, number)
 	end
 	return rounds, count, if seconds > 0 then 60 * count / seconds else 0
 end
+-- Average of every saved round plus the one being played. The clock stops with a full bag and between rounds.
+local function longTerm(): string
+	local _, count = average(1)
+	local seconds = 0
+	for _, item in history do
+		seconds += item.seconds
+	end
+	if roundOn then
+		count += stats.coins
+		seconds += stats.seconds
+	end
+	return if seconds >= 1 then string.format("%.1f", 60 * count / seconds) else "–"
+end
 local function overview(): string
 	local rounds, count, perMinute = average(1)
 	if rounds == 0 then
@@ -478,6 +518,19 @@ local function overall(): string
 			seen[item.map] = true
 			local rounds, _, perMinute = average(1, item.map)
 			table.insert(lines, string.format("%s: %d rounds, %.1f/min", item.map, rounds, perMinute))
+		end
+	end
+	for from, name in { [0] = "0-1 rivals", "1-2 rivals", "2-3 rivals", "3+ rivals" } do
+		local rounds, count, seconds = 0, 0, 0
+		for _, item in history do
+			if item.against and math.min(3, math.floor(item.against)) == from then
+				rounds += 1
+				count += item.coins
+				seconds += item.seconds
+			end
+		end
+		if rounds > 0 then
+			table.insert(lines, string.format("%s: %d rounds, %.1f/min", name, rounds, 60 * count / seconds))
 		end
 	end
 	return table.concat(lines, "\n")
@@ -628,7 +681,7 @@ local function createLog()
 					(tonumber(e.travelMs) or 0) + begun
 				)}s, waiting {clock((tonumber(e.waitingMs) or 0) + begun)}s, lost {e.estimatedLosses}, dropped {e.droppedTargets}, stalls {e.stalls}, retries {e.retries}`
 			elseif name == "target" then
-				close(e.timeMs)
+				close(e.timeMs, if e.cause == "on_the_way" then "grabbing one on the way" else nil)
 				if e.coin then
 					open = { coin = e.coin, at = tonumber(e.timeMs) or 0, studs = e.studs }
 				end
@@ -934,6 +987,8 @@ local function savePrefs()
 		AutoBuyTiers = autoBuyTiers,
 		AutoBuyFinal = autoBuyFinal,
 		KeepTokens = keepTokens,
+		FinalBought = finalBought,
+		AutoClosePopups = autoClose,
 		BarX = barX,
 		BarY = barY,
 	}
@@ -1349,8 +1404,10 @@ local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
 			end
 		end
 	end
+	rivalCount = #runners - 1
 	local evaluation: Evaluation<BasePart> = { rival = {}, scores = {} }
 	local selected, why = choose(runners, list, current, evaluation)
+	lastReason = why
 	local elapsed = os.clock() - started
 	log.decide(
 		selected,
@@ -1456,6 +1513,10 @@ local function buyPass(
 			end
 			log.emit("purchase_update", { tiers = pending.tiers, cost = pending.spent, tier = tier, balance = balance })
 			pendingPurchase, refused = nil, 0
+			if pending.tiers == 0 then
+				finalBought = title
+				savePrefs()
+			end
 			return prefix .. (if pending.tiers > 0 then " · Tiers unlocked" else " · Tokens spent")
 		end
 		-- Only retry when neither side moved, so a slow update can't cause a second purchase.
@@ -1472,7 +1533,9 @@ local function buyPass(
 	end
 
 	local final = tier == total
-	if (final and not autoBuyFinal) or (not final and not autoBuyTiers) then
+	-- Auto-buy saves up for the final reward once. Buying it again needs its own switch.
+	local wanted = if final then autoBuyFinal or (autoBuyTiers and finalBought ~= title) else autoBuyTiers
+	if not wanted then
 		return prefix .. (if final then " · Pass complete" else " · Finish pass first")
 	end
 	local price = if final then finalPrice else tierPrice
@@ -1484,7 +1547,7 @@ local function buyPass(
 	end
 	local affordable = math.floor((balance - keepTokens) / price)
 	if affordable < 1 then
-		return prefix .. ` · Need {price + keepTokens - balance} more`
+		return prefix .. ` · Need {price + keepTokens - balance} more{if final then " for the final reward" else ""}`
 	end
 
 	local name = if final then "BuyBattlePassFinalReward" else "BuyBattlePassTiers"
@@ -1820,7 +1883,7 @@ local fill = rect(progress, "Fill", 0, 0, 0, 6, accent)
 rounded(fill, 3)
 local bagText = label("Count", 104, 32, 60, 12, false)
 local cpmText = label("Rate", 159, 11, 70, 18, true)
-label("Unit", 159, 32, 70, 12, true).Text = "coins/min"
+label("Unit", 159, 32, 70, 12, true).Text = "avg/min"
 local pause = button("Pause", 236, 68)
 pause.TextColor3, pause.BackgroundColor3 = ink, accent
 local open = button("Menu", 311, 60)
@@ -1934,7 +1997,7 @@ local function show(state: string)
 	fill.Size = UDim2.fromScale(fraction, 1)
 	bagText.Text = if capacity > 0 then `{count}/{capacity}` elseif count > 0 then tostring(count) else "Bag"
 	local result = if roundOn then stats else previousRound
-	cpmText.Text = if result then rate(result) else "–"
+	cpmText.Text = longTerm()
 	if status then
 		status:SetTitle(if roundOn then "This round" elseif result then "Last round" else "Round stats")
 		status:SetDesc(if result then summary(result) else "Stats appear when the round starts.")
@@ -2136,7 +2199,7 @@ local function buildMenu()
 	rewards:Toggle({
 		Title = "Auto-buy tiers",
 		Value = autoBuyTiers,
-		Desc = "Buy and claim · 600 tokens max per tier",
+		Desc = "Buys and claims every tier, then the final reward once.",
 		Callback = function(value: boolean)
 			autoBuyTiers = value
 			refused = 0
@@ -2146,7 +2209,7 @@ local function buildMenu()
 	rewards:Toggle({
 		Title = "Repeat final reward",
 		Value = autoBuyFinal,
-		Desc = "Rebuy at the listed price after the pass.",
+		Desc = "Keeps buying it again. This keeps spending tokens.",
 		Callback = function(value: boolean)
 			autoBuyFinal = value
 			refused = 0
@@ -2159,6 +2222,15 @@ local function buildMenu()
 		Desc = "Collect unlocked tiers and gifts.",
 		Callback = function(value: boolean)
 			autoChristmas = value
+			savePrefs()
+		end,
+	})
+	rewards:Toggle({
+		Title = "Close reward popups",
+		Value = autoClose,
+		Desc = "Presses Claim on item popups for you.",
+		Callback = function(value: boolean)
+			autoClose = value
 			savePrefs()
 		end,
 	})
@@ -2249,6 +2321,38 @@ task.spawn(function()
 			rewardSummary = summary
 		end
 		task.wait(2)
+	end
+end)
+
+-- Item popups cover the screen until Claim is pressed.
+local function press(target: GuiButton)
+	if type(env.firesignal) == "function" then
+		pcall(env.firesignal, target.Activated)
+		pcall(env.firesignal, target.MouseButton1Click)
+	elseif type(env.getconnections) == "function" then
+		for _, signal in { target.Activated, target.MouseButton1Click } :: { any } do
+			for _, connection in env.getconnections(signal) do
+				pcall(connection.Fire, connection)
+			end
+		end
+	end
+end
+task.spawn(function()
+	while running do
+		if autoClose then
+			local node: Instance? = player:FindFirstChildOfClass("PlayerGui")
+			for _, name in { "CrossPlatform", "NewItem", "Medium" } do
+				node = node and node:FindFirstChild(name)
+			end
+			if node and node:IsA("GuiObject") and node.Visible then
+				local container = node:FindFirstChild("Container")
+				local claim = container and container:FindFirstChild("Claim")
+				if claim and claim:IsA("GuiButton") then
+					press(claim)
+				end
+			end
+		end
+		task.wait(0.4)
 	end
 end)
 
@@ -2377,7 +2481,9 @@ local function update(step: number)
 		choice = nearby(root, origin) or target
 	end
 	if choice ~= target then
-		if target and cause == "replan" and not touchingSince and not retry[target] then
+		if target and choice and cause == "replan" and lastReason == "on_the_way" then
+			cause = "on_the_way"
+		elseif target and cause == "replan" and not touchingSince and not retry[target] then
 			stats.dropped += 1
 		end
 		log.route(choice, target, cause, origin)
@@ -2387,6 +2493,7 @@ local function update(step: number)
 	end
 	if target or idle ~= "Bag full" then
 		stats.seconds += step
+		stats.rivalSeconds += step * rivalCount
 	end
 	local coin = target
 	log.motion(

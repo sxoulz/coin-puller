@@ -13,6 +13,7 @@ Drag anywhere on the bar outside the buttons. **Start** and **Pause** work witho
 **Farm** shows the current round, or the last completed round while waiting. **Copy round stats** includes the totals and current settings when clipboard access is available.
 
 - **Coins** come from increases reported by the game. The first positive bag report counts as one pickup so joining mid-round doesn't credit coins already in the bag.
+- **Avg/min** on the bar covers every saved round plus the current one. The menu shows this round separately.
 - **Coins/min** divides those gains by active minutes. Time spent waiting for coins or a safe route counts. Paused time, lobby waits, death and time with a full bag do not.
 - **Estimated losses** count untouched targets that disappear or become collected while another live player is within 5 studs and closer than you. The game doesn't identify the winner, so these estimates can miss races or count an unrelated disappearance.
 - **Targets dropped** counts coins it was heading to and then left for a better one or because the murderer was close.
@@ -36,6 +37,7 @@ Run `lune run tests/session.luau` to check the recorder and export format offlin
 - **Collect coins** starts or pauses movement. The status shows the bag once the game reports a pickup.
 - **Speed** adjusts movement from 10 to 40 studs per second. The default is 22.
 - **Nearby pickups** take priority within 3.25 studs, even when a rival looks closer. The script checks after moving 1.25 studs and when a new coin appears. Bag limits, recent attempts and the murderer distance still apply.
+- **On the way** takes a free coin near the route first when it adds at most 20 studs, or half the remaining distance on short trips.
 - **Avoid rivals** uses recent movement to estimate who will reach farther coins first. It normally keeps the current target, but can switch for a substantially closer coin within 6 studs. The planner considers up to 32 coins for its forecast.
 - **Pickup timing** allows movement toward the next safe coin after 0.1 seconds while waiting for confirmation. A pickup that remains available after another 0.5 seconds can be retried.
 - **Under the floor** glides 2.5 studs below the coins. It's on by default. While it waits for the next coin it stays just below the floor, and it comes back up when the bag is full, the round ends or you pause. Both modes temporarily disable character collisions during travel. On stopping, the script checks for clearance and tries nearby space or a previously clear position before restoring the original collision flags. Very high speeds and moving below the floor can cause kicks or position corrections.
@@ -46,8 +48,9 @@ Run `lune run tests/session.luau` to check the recorder and export format offlin
 All switches start off on first use. Your choices persist, including auto prestige. They work independently of the farm.
 
 - **Auto prestige** requests prestige when the game shows the prestige prompt. Prestiging resets your level.
-- **Auto-buy tiers** spends event tokens on Christmas pass tiers and claims what they unlock. It never uses Robux and won't buy a tier that costs more than 600 tokens.
-- **Repeat final reward** keeps buying the final reward at its listed price once the pass is complete.
+- **Auto-buy tiers** spends event tokens on Christmas pass tiers and claims what they unlock. When the pass is complete it saves up and buys the final reward once. It never uses Robux and won't buy a tier that costs more than 600 tokens.
+- **Repeat final reward** keeps buying the final reward again at its listed price.
+- **Close reward popups** presses Claim on item popups. It's on by default.
 - **Keep tokens** is the balance that buying never goes below.
 - **Claim Christmas rewards** claims unlocked tiers and gifting rewards without buying anything.
 

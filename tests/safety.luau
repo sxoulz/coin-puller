@@ -18,9 +18,9 @@ local file: string? = nil
 local block = assert(source:match("%-%- HISTORY START(.-)%-%- HISTORY END"))
 local function open()
 	return luau.load(
-		"local stats = { coins = 0, seconds = 0, losses = 0, dropped = 0 }\n"
+		"local roundOn, stats = false, { coins = 0, seconds = 0, losses = 0, dropped = 0, rivalSeconds = 0 }\n"
 			.. block
-			.. "\nreturn remember, overview, overall, function(name) mapName = name end, history",
+			.. "\nreturn remember, overview, overall, function(name) mapName = name end, history, longTerm",
 		{
 			environment = {
 				player = { UserId = 1 },
@@ -57,20 +57,28 @@ end
 local remember, overview, overall, setMap = open()
 assert(overview() == "Finish a round to start your history.")
 setMap("Bank")
-remember({ coins = 40, seconds = 60, losses = 1, dropped = 2 })
-remember({ coins = 0, seconds = 4, losses = 0, dropped = 0 })
+remember({ coins = 40, seconds = 60, losses = 1, dropped = 2, rivalSeconds = 0 })
+remember({ coins = 0, seconds = 4, losses = 0, dropped = 0, rivalSeconds = 0 })
 setMap("Mansion")
-remember({ coins = 20, seconds = 60, losses = 0, dropped = 0 })
+remember({ coins = 20, seconds = 60, losses = 0, dropped = 0, rivalSeconds = 0 })
 local again
 remember, overview, again, setMap = open()
 assert(overview():find("2 rounds   ·   60 coins   ·   30.0/min", 1, true), overview())
 assert(again():find("Bank: 1 rounds, 40.0/min", 1, true) and again():find("Mansion: 1 rounds, 20.0/min", 1, true))
 for _ = 1, 600 do
-	remember({ coins = 30, seconds = 60, losses = 0, dropped = 0 })
+	remember({ coins = 30, seconds = 60, losses = 0, dropped = 0, rivalSeconds = 0 })
 end
 local _, _, _, _, history = open()
 assert(#history == 500, "history grew past its limit")
 file = "broken {"
 _, overview = open()
 assert(overview() == "Finish a round to start your history.", "a damaged file should not stop the script")
+
+file = nil
+local play, _, _, _, _, longTerm = open()
+play({ coins = 40, seconds = 60, losses = 0, dropped = 0, rivalSeconds = 0 })
+play({ coins = 20, seconds = 120, losses = 0, dropped = 0, rivalSeconds = 360 })
+assert(longTerm() == "20.0", "the average should weigh rounds by their time")
+local _, _, totals = open()
+assert(totals():find("3+ rivals: 1 rounds, 10.0/min", 1, true) and totals():find("0-1 rivals: 1 rounds, 40.0/min", 1, true))
 print("Murderer checks and round history passed")

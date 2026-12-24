@@ -54,6 +54,7 @@ return function(tiers, final, reserve, claims)
 end, function()
 	pendingPurchase, refused = nil, 0
 	table.clear(boughtTier)
+	finalBought = ""
 end]],
 	{
 		environment = {
@@ -64,6 +65,8 @@ end]],
 			ReplicatedStorage = storage,
 			remotes = remotes,
 			log = { emit = function() end },
+			finalBought = "",
+			savePrefs = function() end,
 			require = function(module)
 				return if module == storage.Modules.ProfileData then profiles else info
 			end,
@@ -105,7 +108,7 @@ run(true, true, 600, false)
 assert(#calls == 3, "trusted stale tier")
 profile.CurrentTier = 5
 run(true, true, 600, false)
-run(true, false, 600, false)
+run(false, false, 600, false)
 run(true, true, 4000, false)
 assert(#calls == 3, "ignored final switch or reserve")
 run(true, true, 600, false)
@@ -156,4 +159,24 @@ for _ = 1, 200 do
 	run(true, false, 0, false)
 end
 assert(#calls == 3, "kept sending refused purchases")
+
+-- Auto-buy alone: save up, buy the final reward once, then stop.
+reset()
+calls, profile.CurrentTier = {}, 5
+wallet.Snowflakes = 1900
+now += 100
+assert(run(true, false, 0, false):find("Need 100 more for the final reward", 1, true))
+assert(#calls == 0)
+wallet.Snowflakes = 2100
+run(true, false, 0, false)
+assert(#calls == 1 and calls[1][1] == "BuyBattlePassFinalReward")
+wallet.Snowflakes = 100
+now += 2
+run(true, false, 0, false)
+wallet.Snowflakes = 9000
+for _ = 1, 30 do
+	now += 2
+	run(true, false, 0, false)
+end
+assert(#calls == 1, "bought the final reward again without the repeat switch")
 print("Christmas pass limits, claims, stale data and final reward repeat checks passed")
