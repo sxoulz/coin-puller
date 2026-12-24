@@ -23,7 +23,7 @@ Drag anywhere on the bar outside the buttons. **Start** and **Pause** work witho
 
 Recording starts when the script loads and continues across rounds. After a few rounds, go to **Menu → Logs → Save full log to a file**. Attach the resulting `CoinPuller-session-<timestamp>.json` from your executor's workspace. Saving again updates the same file for this session. **Copy log** copies a short text version that fits in one message: totals, each map's average and what happened to every target in the newest rounds. These buttons appear only when the corresponding function is available. If WindUI fails, `getgenv().CoinPullerLog()` returns the JSON string.
 
-The log stays local. Nothing is uploaded automatically. Export before reloading or leaving. The recording holds the latest 16,000 events in memory. The Logs tab and `droppedEvents` show whether the beginning was trimmed.
+The full log is also saved after every round to `CoinPuller-latest-<user id>.json`, which is overwritten each time. The log stays local. Nothing is uploaded automatically. Export before reloading or leaving. The recording holds the latest 16,000 events in memory. The Logs tab and `droppedEvents` show whether the beginning was trimmed.
 
 - Each event has a round number and elapsed milliseconds. Coin numbers are local to the session. The recorder includes in-game positions, timing and farm settings. It omits player names, account IDs and chat.
 - Plans record target choice, route reason, alternatives scored, rival arrival estimates and planning time. Nearby skips record the reason when it changes. Target changes include distance, direction and time spent on the previous target.
@@ -37,6 +37,7 @@ Run `lune run tests/session.luau` to check the recorder and export format offlin
 - **Collect coins** starts or pauses movement. The status shows the bag once the game reports a pickup.
 - **Speed** adjusts movement from 10 to 40 studs per second. The default is 22.
 - **Nearby pickups** take priority within 3.25 studs, even when a rival looks closer. The script checks after moving 1.25 studs and when a new coin appears. Bag limits, recent attempts and the murderer distance still apply.
+- **Early grab** touches a coin from up to 4 studs away and carries on to the next one. If it isn't confirmed within 0.35 seconds, the coin is collected up close instead. After 4 refusals in a row it stays off for the rest of the round. It's on by default and doesn't change the speed.
 - **On the way** takes a free coin near the route first when it adds at most 20 studs, or half the remaining distance on short trips.
 - **Avoid rivals** uses recent movement to estimate who will reach farther coins first. It normally keeps the current target, but can switch for a substantially closer coin within 6 studs. The planner considers up to 32 coins for its forecast.
 - **Pickup timing** allows movement toward the next safe coin after 0.1 seconds while waiting for confirmation. A pickup that remains available after another 0.5 seconds can be retried.
@@ -66,6 +67,7 @@ Optional values above the loader override saved preferences each time you run it
 getgenv().CoinPullerConfig = {
     Speed = 22,
     AvoidRivals = true,
+    EarlyGrab = true,
     MurdererDistance = 8,
     Under = true,
     AutoStart = true,

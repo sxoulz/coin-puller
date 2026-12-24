@@ -252,6 +252,8 @@ local SCAN_DISTANCE = 1.25
 local FIRST_ATTEMPT = 0.10
 local CONFIRM_WINDOW = 0.5
 local TOUCH_TIME = 0.6
+local EARLY_REACH = 4 -- studs from the coin where an early touch is tried
+local EARLY_WINDOW = 0.35 -- confirmations usually take 0.2 to 0.3 seconds; after that turn back while it's close
 local SKIP_TIME = 2 -- seconds to ignore a coin that didn't count
 
 local CollectionService = game:GetService("CollectionService")
@@ -327,6 +329,7 @@ local function clampSpeed(value: number): number
 end
 local speed = clampSpeed(numberOption("Speed", 22))
 local avoidRivals = flag("AvoidRivals", true)
+local earlyGrab = flag("EarlyGrab", true)
 -- Under the floor became the default in settings version 2. Drop the old saved default once.
 if prefs.version ~= 2 then
 	prefs.Under = nil
@@ -367,6 +370,9 @@ local coins: { [BasePart]: true } = {}
 local skipUntil: { [BasePart]: number } = {}
 local retry: { [BasePart]: boolean } = {}
 local scanOrigin: Vector3? = nil
+local earlyTouch: { [BasePart]: number } = {}
+local earlyWorks, earlyFails, earlyStreak = 0, 0, 0
+local earlyRefused = false
 local freshCoin = false
 local rivalCount = 0
 local lastReason = ""
@@ -416,8 +422,9 @@ type Result = {
 	rivals: boolean,
 	against: number?, -- average number of other players collecting
 	version: string,
+	early: boolean?,
 }
-local VERSION = "24 Dec c"
+local VERSION = "24 Dec d"
 local MAX_RESULTS = 500
 local historyFile = `CoinPuller-history-{player.UserId}.json`
 local history: { Result } = {}
@@ -455,6 +462,7 @@ local function remember(round: typeof(stats))
 		rivals = avoidRivals,
 		against = math.round(10 * round.rivalSeconds / round.seconds) / 10,
 		version = VERSION,
+		early = earlyGrab,
 	})
 	while #history > MAX_RESULTS do
 		table.remove(history, 1)
@@ -520,6 +528,29 @@ local function overall(): string
 			table.insert(lines, string.format("%s: %d rounds, %.1f/min", item.map, rounds, perMinute))
 		end
 	end
+	-- Compare versions together with how many rivals they faced.
+	local versions: { string } = {}
+	for _, item in history do
+		if item.version and not table.find(versions, item.version) then
+			table.insert(versions, item.version)
+		end
+	end
+	for _, name in versions do
+		local rounds, count, seconds, against, known = 0, 0, 0, 0, 0
+		for _, item in history do
+			if item.version == name then
+				rounds += 1
+				count += item.coins
+				seconds += item.seconds
+				if item.against then
+					against += item.against * item.seconds
+					known += item.seconds
+				end
+			end
+		end
+		local faced = if known > 0 then string.format(", %.1f rivals on average", against / known) else ""
+		table.insert(lines, string.format("Version %s: %d rounds, %.1f/min%s", name, rounds, 60 * count / seconds, faced))
+	end
 	for from, name in { [0] = "0-1 rivals", "1-2 rivals", "2-3 rivals", "3+ rivals" } do
 		local rounds, count, seconds = 0, 0, 0
 		for _, item in history do
@@ -574,6 +605,7 @@ local function createLog()
 			speed = speed,
 			enabled = enabled,
 			avoidRivals = avoidRivals,
+			earlyGrab = earlyGrab,
 			under = under,
 			murdererDistance = radius,
 			autoBuyTiers = autoBuyTiers,
@@ -650,13 +682,14 @@ local function createLog()
 		local open: { coin: unknown, at: number, studs: unknown }? = nil
 		local why: { [unknown]: unknown } = {}
 		local tried: { [unknown]: boolean } = {}
+		local early: { [unknown]: boolean } = {}
 		local begun = 0
 		local function clock(at: unknown): string
 			return string.format("%.1f", ((tonumber(at) or 0) - begun) / 1000)
 		end
 		local function close(at: unknown, result: string?)
 			if open then
-				local outcome = result or (if tried[open.coin] then "touched" else `dropped: {why[open.coin] or "better coin"}`)
+				local outcome = result or (if early[open.coin] then "early grab" elseif tried[open.coin] then "touched" else `dropped: {why[open.coin] or "better coin"}`)
 				local spent = ((tonumber(at) or 0) - open.at) / 1000
 				table.insert(
 					section.rows,
@@ -673,6 +706,7 @@ local function createLog()
 				begun = tonumber(e.timeMs) or 0
 				table.clear(why)
 				table.clear(tried)
+				table.clear(early)
 				section = { head = `Round {e.round} ({e.source})`, rows = {} }
 				table.insert(sections, section)
 			elseif name == "round_end" then
@@ -691,6 +725,13 @@ local function createLog()
 				why[e.coin] = e.reason
 			elseif name == "attempt" then
 				tried[e.coin] = true
+				early[e.coin] = e.early == true
+			elseif name == "early_result" then
+				if not e.worked then
+					table.insert(section.rows, `{clock(e.timeMs)} early grab of #{e.coin} didn't count`)
+				end
+			elseif name == "early_off" then
+				table.insert(section.rows, `{clock(e.timeMs)} early grab switched off`)
 			elseif name == "bag" then
 				table.insert(section.rows, `{clock(e.timeMs)} bag {e.count}`)
 			elseif name == "roles_ready" or name == "first_move" or name == "no_clear_space" then
@@ -909,14 +950,20 @@ local function createLog()
 			estimatedLoss = loss,
 		})
 	end
-	local function attempt(coin: BasePart, again: boolean)
+	local function attempt(coin: BasePart, again: boolean, early: number?)
 		prune()
 		if again then
 			totals.retries += 1
 		end
 		local now = os.clock()
 		table.insert(pending, { coin = id(coin), kind = tostring(coin:GetAttribute("CoinID") or ""), at = now })
-		emit("attempt", { coin = id(coin), travelMs = ms(now - routeAt), retry = again })
+		emit("attempt", {
+			coin = id(coin),
+			travelMs = ms(now - routeAt),
+			retry = again,
+			early = early ~= nil,
+			studs = if early then tenth(early) else nil,
+		})
 	end
 	local function bag(key: string, count: number, gain: number, credited: boolean)
 		prune()
@@ -943,8 +990,23 @@ local function createLog()
 			estimatedDelayMs = if match then ms(os.clock() - match.at) else nil,
 		})
 	end
+	-- Whether an early touch counted. Tells us if the game accepts them.
+	local function early(coin: BasePart, worked: boolean, seconds: number)
+		emit("early_result", { coin = id(coin), worked = worked, afterMs = ms(seconds) })
+	end
+	-- Overwrites one file after each round, so the newest log is always there without pressing save.
+	local latest = `CoinPuller-latest-{player.UserId}.json`
+	local function autosave()
+		if diskEnabled then
+			pcall(function()
+				env.writefile(latest, export())
+			end)
+		end
+	end
 	emit("start", settings())
 	return {
+		early = early,
+		autosave = autosave,
 		emit = emit,
 		save = save,
 		export = export,
@@ -980,6 +1042,7 @@ local function savePrefs()
 		Speed = speed,
 		AutoStart = enabled,
 		AvoidRivals = avoidRivals,
+		EarlyGrab = earlyGrab,
 		Under = under,
 		MurdererDistance = radius,
 		AutoPrestige = autoPrestige,
@@ -1134,12 +1197,17 @@ local function clearRound()
 	if stats.seconds > 0 or stats.coins > 0 then
 		previousRound = stats
 		remember(stats)
+		task.delay(1, log.autosave)
 	end
 	stats = newStats()
 	roundId += 1
 	bagVersion += 1
 	table.clear(skipUntil)
 	table.clear(retry)
+	table.clear(earlyTouch)
+	-- Try again next round, unless it has mostly been refused so far.
+	earlyStreak = 0
+	earlyRefused = earlyFails > earlyWorks
 	table.clear(bags)
 end
 local function newRound(source: string)
@@ -2161,6 +2229,16 @@ local function buildMenu()
 		end,
 	})
 	settings:Toggle({
+		Title = "Early grab",
+		Desc = "Touch coins just before reaching them and keep moving.",
+		Value = earlyGrab,
+		Callback = function(value: boolean)
+			earlyGrab = value
+			earlyRefused, earlyWorks, earlyFails, earlyStreak = false, 0, 0, 0
+			savePrefs()
+		end,
+	})
+	settings:Toggle({
 		Title = "Under the floor",
 		Desc = "Travel 2.5 studs below the coins.",
 		Value = under,
@@ -2424,6 +2502,38 @@ local function hold(root: BasePart, step: number)
 	glide(root, intended)
 end
 
+-- Touch a coin just before reaching it and carry on, instead of stopping on top of it.
+-- If that doesn't count, the coin becomes a normal target again and is collected up close.
+local nextEarly = 0
+local function finishEarly(root: BasePart, now: number)
+	local again = now >= nextEarly
+	if again then
+		nextEarly = now + 0.04
+	end
+	for coin, since in earlyTouch do
+		local gone = not coin:IsDescendantOf(workspace) or coin:GetAttribute("Collected") == true
+		if gone or now - since > EARLY_WINDOW then
+			earlyTouch[coin] = nil
+			log.early(coin, gone, now - since)
+			if gone then
+				earlyWorks += 1
+				earlyStreak = 0
+			else
+				earlyFails += 1
+				earlyStreak += 1
+			end
+			-- Several refusals in a row: collect normally for the rest of the round.
+			if not earlyRefused and earlyStreak >= 4 then
+				earlyRefused = true
+				log.emit("early_off", { worked = earlyWorks, failed = earlyFails })
+			end
+		elseif again and now - since < 0.12 and (root.Position - coin.Position).Magnitude <= EARLY_REACH + 1.5 then
+			touch(root, coin, 0)
+			touch(root, coin, 1)
+		end
+	end
+end
+
 local function update(step: number)
 	local root = rootOf(player)
 	if not enabled or not roundOn or died or not root or not inRound(player) then
@@ -2454,6 +2564,7 @@ local function update(step: number)
 			nextPlan = 0
 		end
 	end
+	finishEarly(root, now)
 	local choice = target
 	local cause = "replan"
 	local origin = pickupOrigin(root)
@@ -2490,6 +2601,32 @@ local function update(step: number)
 		intended = root.Position
 		bestDistance, lastProgress, touchingSince, nextTouch = math.huge, now, nil, 0
 		target = choice
+	end
+	-- Only when there is another coin to go to. Otherwise finish this one normally.
+	if target and earlyGrab and not earlyRefused and not touchingSince and not retry[target] then
+		local coin = target
+		local gap = (root.Position - coin.Position).Magnitude
+		if gap <= EARLY_REACH then
+			skipUntil[coin] = now + EARLY_WINDOW
+			retry[coin] = true
+			local following: BasePart?
+			following, idle = plan(root, nil)
+			if following then
+				log.attempt(coin, false, gap)
+				touch(root, coin, 0)
+				touch(root, coin, 1)
+				earlyTouch[coin] = now
+				log.route(following, coin, "early_grab", origin)
+				intended = root.Position
+				bestDistance, lastProgress, nextTouch = math.huge, now, 0
+				target = following
+				nextPlan = now + REPLAN_EVERY
+			else
+				skipUntil[coin] = nil
+				retry[coin] = nil
+				idle = "Collecting"
+			end
+		end
 	end
 	if target or idle ~= "Bag full" then
 		stats.seconds += step

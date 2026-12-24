@@ -31,6 +31,7 @@ local function open()
 				speed = 22,
 				under = true,
 				avoidRivals = true,
+				earlyGrab = true,
 				http = {
 					JSONEncode = function(_, data)
 						return serde.encode("json", data)
@@ -80,5 +81,6 @@ play({ coins = 40, seconds = 60, losses = 0, dropped = 0, rivalSeconds = 0 })
 play({ coins = 20, seconds = 120, losses = 0, dropped = 0, rivalSeconds = 360 })
 assert(longTerm() == "20.0", "the average should weigh rounds by their time")
 local _, _, totals = open()
+assert(totals():find("Version ", 1, true) and totals():find("2 rounds, 20.0/min, 2.0 rivals on average", 1, true), totals())
 assert(totals():find("3+ rivals: 1 rounds, 10.0/min", 1, true) and totals():find("0-1 rivals: 1 rounds, 40.0/min", 1, true))
 print("Murderer checks and round history passed")
