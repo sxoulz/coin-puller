@@ -1,5 +1,5 @@
 --!strict
--- Coin puller for Murder Mystery 2 private servers.
+-- Coin puller for Murder Mystery 2.
 -- Plans around the other players so several people can run it without chasing the same coin.
 -- Optional, before loading: getgenv().CoinPullerConfig = { Speed = 22 }
 
@@ -143,16 +143,6 @@ if type(shared_.CoinPullerStop) == "function" then
 end
 if game.GameId ~= GAME_ID then
 	notify("This only works in Murder Mystery 2.")
-	return
-end
-
--- Only runs where everyone agreed to it. If the server type can't be read, it stays off.
-local okType, serverType = pcall(function()
-	local storage = game:GetService("RobloxReplicatedStorage" :: any) :: any
-	return storage:WaitForChild("GetServerType", 10):InvokeServer()
-end)
-if not okType or serverType ~= "VIPServer" then
-	notify(if okType then "Join a private server first." else "Couldn't check that this is a private server.")
 	return
 end
 if type(touch) ~= "function" then
