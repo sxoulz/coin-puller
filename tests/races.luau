@@ -37,6 +37,10 @@ local function checkRoutes()
 	assert(choose({ me, rival }, coinsAt(10, -22), 1) == 1, "yielded to a player heading away")
 	rival.dir = point(1, 0)
 	assert(choose({ me, rival }, coinsAt(10, -22), 1) == 2, "followed a faster rival")
+	rival.pos = point(1.5, 0)
+	assert(choose({ me, rival }, coinsAt(2, 20), 2) == 1, "walked past a contested pickup within two studs")
+	assert(choose({ me }, coinsAt(4, 20), 2) == 1, "kept a distant destination over a close pickup")
+	assert(choose({ me }, coinsAt(0, 7), 2) == 1, "skipped the coin at the current position")
 end
 if not process.args[1] then
 	checkRoutes()

@@ -8,7 +8,10 @@ type Point = { X: number, Y: number, Z: number }
 type Runner = { id: number, pos: Point, speed: number, dir: Point? }
 type Coin<K> = { key: K, pos: Point }
 
-local HORIZON = 12 -- seconds of future coins to plan for
+local PICKUP_RADIUS = 3.25
+local CLOSE_RADIUS = 6
+local MAX_FORECAST = 32
+local HORIZON = 6 -- seconds of future coins to plan for
 local DISCOUNT = 5 -- lower values care more about the next coin than later ones
 local CANDIDATES = 6 -- how many first coins to compare
 
@@ -26,22 +29,26 @@ local function rollout<K>(runners: { Runner }, coins: { Coin<K> }, first: number
 	local best: { number }, arrival: { number } = table.create(count, 0), table.create(count, math.huge)
 
 	local function aim(r: number)
-		best[r], arrival[r] = 0, math.huge
+		local origin = pos[r]
+		local nearest, squared = 0, math.huge
 		for c, coin in coins do
 			if not taken[c] then
-				local t = time[r] + distance(pos[r], coin.pos) / runners[r].speed
-				if t < arrival[r] then
-					best[r], arrival[r] = c, t
+				local x, y, z = origin.X - coin.pos.X, origin.Y - coin.pos.Y, origin.Z - coin.pos.Z
+				local d = x * x + y * y + z * z
+				if d < squared then
+					nearest, squared = c, d
 				end
 			end
 		end
+		best[r], arrival[r] = nearest, time[r] + math.sqrt(squared) / runners[r].speed
 	end
 
-	for r = 1, count do
+	pos[1] = runners[1].pos
+	best[1], arrival[1] = first, distance(pos[1], coins[first].pos) / runners[1].speed
+	for r = 2, count do
 		pos[r] = runners[r].pos
 		aim(r)
 	end
-	best[1], arrival[1] = first, distance(pos[1], coins[first].pos) / runners[1].speed
 
 	local score = 0
 	while true do
@@ -65,8 +72,8 @@ local function rollout<K>(runners: { Runner }, coins: { Coin<K> }, first: number
 			if best[other] == c then
 				if other ~= r then
 					-- They walked toward a coin that is gone, so they lose that time.
-					local wasted = math.min(t - time[other], distance(pos[other], coins[c].pos) / runners[other].speed)
-					local total = distance(pos[other], coins[c].pos) / runners[other].speed
+					local total = arrival[other] - time[other]
+					local wasted = math.min(t - time[other], total)
 					if wasted > 0 and total > 0 then
 						local a, b, k = pos[other], coins[c].pos, wasted / total
 						pos[other] = { X = a.X + (b.X - a.X) * k, Y = a.Y + (b.Y - a.Y) * k, Z = a.Z + (b.Z - a.Z) * k }
@@ -105,9 +112,10 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 	local me = runners[1]
 	type Option = { index: number, eta: number }
 	local free: { Option }, contested: { Option } = {}, {}
-	local keep = false
+	local order: { Option } = {}
+	local keepDistance, closestFree = math.huge, math.huge
 	local close: K? = nil
-	local closest = 3.25
+	local closest = math.huge
 	for c, coin in coins do
 		local d = distance(me.pos, coin.pos)
 		local mine = d / me.speed
@@ -120,18 +128,24 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 		end
 		if choices == free then
 			if coin.key == current then
-				keep = true
+				keepDistance = d
 			end
-			if d < closest then
-				close, closest = coin.key, d
-			end
+			closestFree = math.min(closestFree, d)
 		end
-		table.insert(choices, { index = c, eta = mine })
+		if d < closest then
+			close, closest = coin.key, d
+		end
+		local option = { index = c, eta = mine }
+		table.insert(choices, option)
+		if #coins > MAX_FORECAST then
+			table.insert(order, option)
+		end
 	end
-	if close ~= nil then
+	-- A close pickup is worth trying even if another runner looks a fraction faster.
+	if closest <= PICKUP_RADIUS then
 		return close
 	end
-	if keep then
+	if keepDistance < math.huge and (closestFree > CLOSE_RADIUS or keepDistance <= 1.75 * closestFree) then
 		return current
 	end
 
@@ -161,8 +175,31 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 	table.sort(options, function(a: Option, b: Option)
 		return a.eta < b.eta
 	end)
-	if #options == 1 or options[1].eta * me.speed <= 6 then
+	if #options == 1 or options[1].eta * me.speed <= CLOSE_RADIUS then
 		return coins[options[1].index].key
+	end
+
+	-- Bound the forecast to local pickups. Keep the contested ones in the
+	-- simulation so the time rivals spend collecting them is represented.
+	local forecast = coins
+	local indices: { [number]: number } = {}
+	if #coins > MAX_FORECAST then
+		forecast = {}
+		local function include(index: number)
+			if not indices[index] and #forecast < MAX_FORECAST then
+				table.insert(forecast, coins[index])
+				indices[index] = #forecast
+			end
+		end
+		for i = 1, math.min(CANDIDATES, #options) do
+			include(options[i].index)
+		end
+		table.sort(order, function(a: Option, b: Option)
+			return a.eta < b.eta
+		end)
+		for i = 1, MAX_FORECAST do
+			include(order[i].index)
+		end
 	end
 
 	-- Let nearby clusters break a close race. Don't cross the map for a future pickup.
@@ -173,7 +210,7 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 		if delay > 0.55 then
 			break
 		end
-		local score = rollout(runners, coins, option.index) - delay * 0.7
+		local score = rollout(runners, forecast, indices[option.index] or option.index) - delay * 0.7
 		if score > bestScore then
 			bestKey, bestScore = coins[option.index].key, score
 		end
@@ -184,6 +221,9 @@ end
 
 local GAME_ID = 66654135
 local REPLAN_EVERY = 0.25
+local SCAN_DISTANCE = 1.25
+local FIRST_ATTEMPT = 0.10
+local CONFIRM_WINDOW = 0.5
 local TOUCH_TIME = 0.6
 local SKIP_TIME = 2 -- seconds to ignore a coin that didn't count
 
@@ -234,6 +274,8 @@ local running, enabled = true, config.AutoStart ~= false
 local connections: { RBXScriptConnection } = {}
 local coins: { [BasePart]: true } = {}
 local skipUntil: { [BasePart]: number } = {}
+local retry: { [BasePart]: boolean } = {}
+local scanOrigin: Vector3? = nil
 local bags: { [string]: { count: number, max: number } } = {}
 local roles: { [any]: any } = {}
 local roundOn, died = false, false
@@ -302,6 +344,7 @@ end
 local function addCoin(item: Instance)
 	if item:IsA("BasePart") then
 		coins[item] = true
+		scanOrigin = nil
 	end
 end
 for _, tag in { "ServerCoin", "ServerCoinPart" } do
@@ -319,6 +362,7 @@ connect(workspace.DescendantRemoving, function(item)
 	if item:IsA("BasePart") then
 		coins[item] = nil
 		skipUntil[item] = nil
+		retry[item] = nil
 	end
 end)
 for _, item in workspace:GetDescendants() do
@@ -337,6 +381,7 @@ local function clearRound()
 	roundId += 1
 	bagVersion += 1
 	table.clear(skipUntil)
+	table.clear(retry)
 	table.clear(bags)
 end
 local function newRound()
@@ -474,6 +519,25 @@ local function point(v: Vector3): Point
 	return { X = v.X, Y = v.Y, Z = v.Z }
 end
 
+local function pickupOrigin(root: BasePart): Vector3
+	return if under then root.Position + Vector3.new(0, 2.5, 0) else root.Position
+end
+
+-- Check for a pickup between full route decisions, including newly spawned coins.
+-- Only inspect attributes and the murderer route for coins within reach.
+local function nearby(root: BasePart, origin: Vector3): BasePart?
+	local nearest: BasePart? = nil
+	local best = PICKUP_RADIUS
+	local threat = murdererPosition()
+	for coin in coins do
+		local d = (origin - coin.Position).Magnitude
+		if d <= best and available(coin) and (not threat or safeRoute(root.Position, coin.Position, threat)) then
+			best, nearest = d, coin
+		end
+	end
+	return nearest
+end
+
 local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
 	local list: { Coin<BasePart> } = {}
 	local threat = murdererPosition()
@@ -499,7 +563,7 @@ local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
 		end
 		return nil, if full then "Bag full" else "Waiting for coins"
 	end
-	local origin = if under then root.Position + Vector3.new(0, 2.5, 0) else root.Position
+	local origin = pickupOrigin(root)
 	local runners: { Runner } = { { id = player.UserId, pos = point(origin), speed = speed } }
 	if not avoidRivals then
 		return choose(runners, list, current), "Collecting"
@@ -874,10 +938,14 @@ local target: BasePart? = nil
 local intended = Vector3.zero
 local bestDistance, lastProgress, nextPlan = math.huge, 0, 0
 local touchingSince: number? = nil
+local nextTouch = 0
 local idle = "Waiting for coins"
 local movingRound = -1
 local function resetRoute()
-	release()
+	if movingRoot then
+		release()
+	end
+	scanOrigin = nil
 	target, touchingSince = nil, nil
 	nextPlan = 0
 end
@@ -895,17 +963,35 @@ local function update(step: number)
 		movingRound = roundId
 	end
 	if target and not available(target) then
-		target = nil
+		target, touchingSince = nil, nil
 		nextPlan = 0
 	end
-	if now >= nextPlan then
-		local choice, reason = plan(root, target)
-		if choice ~= target then
-			intended = root.Position
-			bestDistance, lastProgress, touchingSince = math.huge, now, nil
+	local choice = target
+	local origin = pickupOrigin(root)
+	if target and touchingSince and not retry[target] and now - touchingSince >= FIRST_ATTEMPT then
+		-- Let confirmation arrive in transit. With no other safe target, finish
+		-- the attempt here rather than waiting idle for the same coin to return.
+		skipUntil[target] = now + CONFIRM_WINDOW
+		retry[target] = true
+		choice, idle = plan(root, nil)
+		local threat = murdererPosition()
+		if not choice and (not threat or safeRoute(root.Position, target.Position, threat)) then
+			skipUntil[target] = nil
+			choice = target
 		end
-		target, idle = choice, reason
 		nextPlan = now + REPLAN_EVERY
+	elseif now >= nextPlan then
+		choice, idle = plan(root, target)
+		scanOrigin = origin
+		nextPlan = now + REPLAN_EVERY
+	elseif not touchingSince and (not scanOrigin or (origin - scanOrigin).Magnitude >= SCAN_DISTANCE) then
+		scanOrigin = origin
+		choice = nearby(root, origin) or target
+	end
+	if choice ~= target then
+		intended = root.Position
+		bestDistance, lastProgress, touchingSince, nextTouch = math.huge, now, nil, 0
+		target = choice
 	end
 	local coin = target
 	if not coin then
@@ -926,6 +1012,7 @@ local function update(step: number)
 		or (touchingSince and now - touchingSince > TOUCH_TIME)
 		or (intended - root.Position).Magnitude > 8
 	then
+		retry[coin] = nil
 		skipUntil[coin] = now + SKIP_TIME
 		resetRoute()
 		show("Switching coins")
@@ -941,7 +1028,8 @@ local function update(step: number)
 		intended = goal
 	end
 	glide(root, intended)
-	if intended == goal then
+	if intended == goal and now >= nextTouch then
+		nextTouch = now + 0.04
 		touchingSince = touchingSince or now
 		touch(root, coin, 0)
 		touch(root, coin, 1)

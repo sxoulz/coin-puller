@@ -12,7 +12,9 @@ Drag the title bar to move the window. Press **Right Shift** to hide or reopen i
 
 - **Collect coins** starts or pauses movement. The status shows the bag once the game reports a pickup.
 - **Speed** adjusts movement from 10 to 40 studs per second. The default is 22.
-- **Avoid rivals** uses recent movement to estimate who will reach a coin first. It sticks to a target unless it becomes unavailable, looks unsafe, a nearby pickup appears or another player has a clear lead. With no clear route it may still compete for a coin.
+- **Nearby pickups** take priority within 3.25 studs, even when a rival looks closer. The script checks after moving 1.25 studs and when a new coin appears. Bag limits, recent attempts and the murderer distance still apply.
+- **Avoid rivals** uses recent movement to estimate who will reach farther coins first. It normally keeps the current target, but can switch for a substantially closer coin within 6 studs. The planner considers up to 32 coins for its forecast.
+- **Pickup timing** allows movement toward the next safe coin after 0.1 seconds while waiting for confirmation. A pickup that remains available after another 0.5 seconds can be retried.
 - **Under the floor** glides 2.5 studs below the coins. It's off by default. Both modes temporarily disable character collisions during travel. Very high speeds and moving below the floor can cause kicks or position corrections.
 - **Avoid murderer** filters routes passing within 5–10 studs of a known murderer. The default is 8. This does not actively flee.
 
