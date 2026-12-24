@@ -345,6 +345,7 @@ local autoClose = flag("AutoClosePopups", true)
 local keepTokens = math.clamp(math.floor(numberOption("KeepTokens", 0)), 0, 10000)
 local running, enabled = true, flag("AutoStart", true)
 local economy = flag("LowPower", config.DashboardSlot == 1 or config.DashboardSlot == 2)
+local antiAfk = flag("AntiAfk", true)
 local barX = math.clamp(numberOption("BarX", 0.5), 0, 1)
 local barY = math.clamp(numberOption("BarY", 0), 0, 1)
 local pendingSave = false
@@ -531,7 +532,7 @@ type Result = {
 	version: string,
 	early: boolean?,
 }
-local VERSION = "24 Dec h"
+local VERSION = "24 Dec i"
 local MAX_RESULTS = 500
 local historyFile = `CoinPuller-history-{player.UserId}.json`
 local history: { Result } = {}
@@ -1162,6 +1163,7 @@ local function savePrefs()
 		Speed = speed,
 		AutoStart = enabled,
 		LowPower = economy,
+		AntiAfk = antiAfk,
 		AvoidRivals = avoidRivals,
 		EarlyGrab = earlyGrab,
 		Under = under,
@@ -2395,6 +2397,40 @@ end
 shared_.CoinPullerStop = stop
 connect(gui.Destroying, stop)
 
+-- ANTI AFK START
+-- Roblox disconnects after 20 minutes without input. Moving the character doesn't count.
+do
+	connect(player.Idled, function(seconds: number)
+		log.emit("idle", { seconds = math.round(seconds), handled = antiAfk })
+		if not antiAfk then
+			return
+		end
+		local ok, reason = pcall(function()
+			local user = game:GetService("VirtualUser")
+			user:CaptureController()
+			user:ClickButton2(Vector2.zero)
+		end)
+		if not ok then
+			warn("Coin puller anti AFK", reason)
+		end
+	end)
+	task.spawn(function()
+		while running do
+			task.wait(45)
+			if running and antiAfk then
+				pcall(function()
+					local manager = game:GetService("VirtualInputManager") :: any
+					local at = input:GetMouseLocation()
+					manager:SendMouseMoveEvent(at.X + 1, at.Y, game)
+					task.wait(0.1)
+					manager:SendMouseMoveEvent(at.X, at.Y, game)
+				end)
+			end
+		end
+	end)
+end
+-- ANTI AFK END
+
 -- SETTINGS SYNC START
 -- Optional. The dashboard's launcher writes the settings chosen there to this file,
 -- so accounts can share them. Changes made in the menu are reported back.
@@ -2409,6 +2445,9 @@ do
 		LowPower = function(value)
 			economy = value
 			applyPower(enabled and economy)
+		end,
+		AntiAfk = function(value)
+			antiAfk = value
 		end,
 		AvoidRivals = function(value)
 			avoidRivals = value
@@ -2447,6 +2486,7 @@ do
 		return {
 			Speed = speed,
 			LowPower = economy,
+			AntiAfk = antiAfk,
 			AvoidRivals = avoidRivals,
 			EarlyGrab = earlyGrab,
 			Under = under,
@@ -2631,6 +2671,15 @@ local function buildMenu()
 				applyPower(enabled and economy)
 				savePrefs()
 			end
+		end,
+	})
+	synced.controls.AntiAfk = settings:Toggle({
+		Title = "Anti AFK",
+		Desc = "Stops Roblox from kicking you for being idle.",
+		Value = antiAfk,
+		Callback = function(value: boolean)
+			antiAfk = value
+			savePrefs()
 		end,
 	})
 	synced.controls.AvoidRivals = settings:Toggle({

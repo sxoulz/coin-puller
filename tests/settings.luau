@@ -5,7 +5,7 @@ local serde = require("@lune/serde")
 local block = assert(fs.readFile("coins.luau"):match("%-%- SETTINGS SYNC START(.-)%-%- SETTINGS SYNC END"))
 local file, saves, power = nil, 0, nil
 local env = {
-	speed = 20, economy = true, enabled = true, avoidRivals = true, earlyGrab = true, under = true, radius = 8,
+	speed = 20, economy = true, antiAfk = true, enabled = true, avoidRivals = true, earlyGrab = true, under = true, radius = 8,
 	autoBuyTiers = true, autoBuyFinal = false, keepTokens = 0, autoChristmas = true, autoClose = true, autoPrestige = true,
 	diskEnabled = true,
 	clampSpeed = function(value) return math.clamp(math.round(value), 10, 40) end,
