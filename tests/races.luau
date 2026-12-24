@@ -22,6 +22,26 @@ local function point(x, z)
 	return { X = x, Y = 0, Z = z }
 end
 
+local function checkRoutes()
+	local me = { id = 1, pos = point(0, 0), speed = 22 }
+	local function coinsAt(...)
+		local coins = {}
+		for key, x in { ... } do
+			table.insert(coins, { key = key, pos = point(x, 0) })
+		end
+		return coins
+	end
+	assert(choose({ me }, coinsAt(-1.5, 4, 6, 8, 10), 2) == 1, "missed a nearby coin")
+	assert(choose({ me }, coinsAt(9, -6, -7, -9, -11), 1) == 1, "abandoned a clear route")
+	local rival = { id = 2, pos = point(7, 0), speed = 22, dir = point(-1, 0) }
+	assert(choose({ me, rival }, coinsAt(10, -22), 1) == 1, "yielded to a player heading away")
+	rival.dir = point(1, 0)
+	assert(choose({ me, rival }, coinsAt(10, -22), 1) == 2, "followed a faster rival")
+end
+if not process.args[1] then
+	checkRoutes()
+end
+
 local function race(seed, mode)
 	math.randomseed(seed)
 	local coins, players, picks, targets = {}, {}, {}, {}
@@ -67,6 +87,9 @@ local function race(seed, mode)
 				end
 			end
 			local d = distance(pos, goal)
+			if d > 0 then
+				player.dir = point((goal.X - pos.X) / d, (goal.Z - pos.Z) / d)
+			end
 			local step = player.speed * 0.05
 			if d <= step then
 				player.pos = goal
@@ -97,7 +120,9 @@ for _, mode in { "nearest", "one smart", "all smart" } do
 	local mine, group, clashes, steps, leads = 0, 0, 0, 0, 0
 	for seed = 1, runs do
 		local first, total, overlap, count, led = race(seed, mode)
-		if led then leads += 1 end
+		if led then
+			leads += 1
+		end
 		mine += first
 		group += total
 		clashes += overlap
@@ -109,7 +134,9 @@ for _, mode in { "nearest", "one smart", "all smart" } do
 			mode,
 			mine / runs,
 			group / runs,
-			100 * clashes / steps, leads, runs
+			100 * clashes / steps,
+			leads,
+			runs
 		)
 	)
 end

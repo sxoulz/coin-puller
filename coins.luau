@@ -5,13 +5,12 @@
 
 -- PLANNER START (pure logic, no Roblox API, so it can be tested offline)
 type Point = { X: number, Y: number, Z: number }
-type Runner = { id: number, pos: Point, speed: number }
+type Runner = { id: number, pos: Point, speed: number, dir: Point? }
 type Coin<K> = { key: K, pos: Point }
 
 local HORIZON = 12 -- seconds of future coins to plan for
 local DISCOUNT = 5 -- lower values care more about the next coin than later ones
 local CANDIDATES = 6 -- how many first coins to compare
-local KEEP_BONUS = 1.1 -- a new target must be this much better before switching
 
 local function distance(a: Point, b: Point): number
 	local x, y, z = a.X - b.X, a.Y - b.Y, a.Z - b.Z
@@ -80,27 +79,63 @@ local function rollout<K>(runners: { Runner }, coins: { Coin<K> }, first: number
 	end
 end
 
--- runners[1] is you. Returns the coin to go for, or nil when there are none.
+-- Only give up a target if the other runner is actually closing on it.
+-- Direction is optional for simulations that only have position samples.
+local function beatsMe(rival: Runner, goal: Point, mine: number, committed: boolean, myId: number): boolean
+	local d = distance(rival.pos, goal)
+	local eta = d / rival.speed
+	if eta > mine then
+		return false
+	end
+	if rival.dir and d > 0 then
+		local dx, dy, dz = goal.X - rival.pos.X, goal.Y - rival.pos.Y, goal.Z - rival.pos.Z
+		local heading = (dx * rival.dir.X + dy * rival.dir.Y + dz * rival.dir.Z) / d
+		if heading < (if committed then 0.8 else 0.45) then
+			return false
+		end
+	end
+	if committed then
+		return eta + 0.12 < mine
+	end
+	return eta < mine or rival.id < myId
+end
+
+-- Keep the current route unless it disappears, becomes unsafe or is a losing race.
 local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): K?
 	local me = runners[1]
-	-- Only fall back to a race when there is no uncontested first choice.
-	-- Keep all coins in the rollout so rivals still spend time reaching theirs.
-	type Option = { index: number, rank: number }
+	type Option = { index: number, eta: number }
 	local free: { Option }, contested: { Option } = {}, {}
+	local keep = false
+	local close: K? = nil
+	local closest = 3.25
 	for c, coin in coins do
-		local mine = distance(me.pos, coin.pos) / me.speed
+		local d = distance(me.pos, coin.pos)
+		local mine = d / me.speed
 		local choices = free
 		for r = 2, #runners do
-			local theirs = distance(runners[r].pos, coin.pos) / runners[r].speed
-			if theirs < mine or (theirs == mine and runners[r].id < me.id) then
+			if beatsMe(runners[r], coin.pos, mine, coin.key == current, me.id) then
 				choices = contested
 				break
 			end
 		end
-		table.insert(choices, { index = c, rank = if coin.key == current then -1 else mine })
+		if choices == free then
+			if coin.key == current then
+				keep = true
+			end
+			if d < closest then
+				close, closest = coin.key, d
+			end
+		end
+		table.insert(choices, { index = c, eta = mine })
 	end
-	-- When boxed in, leave each faster rival their closest likely pickup.
-	-- Being closer to every coin doesn't mean they can take them all at once.
+	if close ~= nil then
+		return close
+	end
+	if keep then
+		return current
+	end
+
+	-- When boxed in, exclude each rival's most likely first stop, not every coin near them.
 	if #free == 0 and #contested > 1 then
 		local claimed: { [number]: boolean } = {}
 		for r = 2, #runners do
@@ -120,19 +155,27 @@ local function choose<K>(runners: { Runner }, coins: { Coin<K> }, current: K?): 
 		end
 	end
 	local options = if #free > 0 then free else contested
+	if #options == 0 then
+		return nil
+	end
 	table.sort(options, function(a: Option, b: Option)
-		return a.rank < b.rank
+		return a.eta < b.eta
 	end)
+	if #options == 1 or options[1].eta * me.speed <= 6 then
+		return coins[options[1].index].key
+	end
 
-	local bestKey: K?, bestScore = nil, -1
+	-- Let nearby clusters break a close race. Don't cross the map for a future pickup.
+	local bestKey, bestScore = coins[options[1].index].key, -math.huge
 	for i = 1, math.min(CANDIDATES, #options) do
-		local index = options[i].index
-		local score = rollout(runners, coins, index)
-		if coins[index].key == current then
-			score *= KEEP_BONUS
+		local option = options[i]
+		local delay = option.eta - options[1].eta
+		if delay > 0.55 then
+			break
 		end
+		local score = rollout(runners, coins, option.index) - delay * 0.7
 		if score > bestScore then
-			bestKey, bestScore = coins[index].key, score
+			bestKey, bestScore = coins[option.index].key, score
 		end
 	end
 	return bestKey
@@ -180,6 +223,7 @@ local function clampSpeed(value: number): number
 end
 local speed = clampSpeed(tonumber(config.Speed) or 22)
 local avoidRivals = config.AvoidRivals ~= false
+local under = config.Under == true
 local configuredRadius = tonumber(config.MurdererDistance) or 8
 if configuredRadius ~= configuredRadius then
 	configuredRadius = 8
@@ -386,12 +430,12 @@ task.spawn(function()
 end)
 
 -- Other players: only the ones who are moving count as rivals, at the speed they really move.
-type Track = { pos: Vector3, speed: number, movedAt: number }
+type Track = { pos: Vector3, speed: number, movedAt: number, dir: Vector3? }
 local tracks: { [Player]: Track } = {}
 task.spawn(function()
 	local last = os.clock()
 	while running do
-		task.wait(0.25)
+		task.wait(0.15)
 		if not running then
 			break
 		end
@@ -412,13 +456,12 @@ task.spawn(function()
 				tracks[other] = { pos = root.Position, speed = 22, movedAt = 0 }
 				continue
 			end
-			local moved = (root.Position - track.pos).Magnitude
+			local delta = root.Position - track.pos
+			local moved = delta.Magnitude
 			track.pos = root.Position
-			if moved > 1 then
-				track.movedAt = now
-				if moved / step < 60 then -- faster than this is a teleport
-					track.speed += (math.clamp(moved / step, 12, 40) - track.speed) * 0.3
-				end
+			if moved > 0.65 and moved / step < 60 then
+				track.movedAt, track.dir = now, delta.Unit
+				track.speed += (math.clamp(moved / step, 12, 40) - track.speed) * 0.45
 			end
 		end
 	end
@@ -456,202 +499,195 @@ local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
 		end
 		return nil, if full then "Bag full" else "Waiting for coins"
 	end
-	local runners: { Runner } = { { id = player.UserId, pos = point(root.Position), speed = speed } }
+	local origin = if under then root.Position + Vector3.new(0, 2.5, 0) else root.Position
+	local runners: { Runner } = { { id = player.UserId, pos = point(origin), speed = speed } }
 	if not avoidRivals then
 		return choose(runners, list, current), "Collecting"
 	end
 	for other, track in tracks do
 		local otherRoot = rootOf(other)
-		if otherRoot and inRound(other) and os.clock() - track.movedAt < 2.5 then
-			table.insert(runners, { id = other.UserId, pos = point(otherRoot.Position), speed = track.speed })
+		if otherRoot and inRound(other) and track.dir and os.clock() - track.movedAt < 0.45 then
+			table.insert(
+				runners,
+				{ id = other.UserId, pos = point(otherRoot.Position), speed = track.speed, dir = point(track.dir) }
+			)
 		end
 	end
 	return choose(runners, list, current), "Collecting"
 end
 
--- Compact controls stay accessible when settings are closed.
-local gui = Instance.new("ScreenGui")
-gui.Name = "CoinPuller"
-gui.ResetOnSpawn = false
-gui.DisplayOrder = 20
-
-local ink = Color3.fromRGB(24, 26, 31)
-local surface = Color3.fromRGB(49, 53, 62)
-local light = Color3.fromRGB(247, 248, 250)
-local muted = Color3.fromRGB(191, 197, 208)
-local gold = Color3.fromRGB(255, 202, 92)
-
-local function roundCorners(item: GuiObject, radius: number)
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, radius)
-	corner.Parent = item
-end
-
-local function frame(parent: Instance, name: string, x: number, y: number, w: number, h: number, color: Color3)
-	local item = Instance.new("Frame")
-	item.Name = name
-	item.BorderSizePixel = 0
-	item.BackgroundColor3 = color
-	item.Position = UDim2.fromOffset(x, y)
-	item.Size = UDim2.fromOffset(w, h)
-	item.Parent = parent
-	return item
-end
-
-local function label(parent: Frame, text: string, x: number, y: number, width: number, size: number)
-	local item = Instance.new("TextLabel")
-	item.Name = text
-	item.Position = UDim2.fromOffset(x, y)
-	item.Size = UDim2.fromOffset(width, 22)
-	item.BackgroundTransparency = 1
-	item.TextXAlignment = Enum.TextXAlignment.Left
-	item.TextTruncate = Enum.TextTruncate.AtEnd
-	item.TextColor3 = light
-	item.Font = Enum.Font.GothamMedium
-	item.TextSize = size
-	item.Text = text
-	item.Parent = parent
-	return item
-end
-
-local function button(parent: Frame, name: string, text: string, x: number, y: number, width: number)
-	local item = Instance.new("TextButton")
-	item.Name = name
-	item.Position = UDim2.fromOffset(x, y)
-	item.Size = UDim2.fromOffset(width, 42)
-	item.BackgroundColor3 = surface
-	item.TextColor3 = light
-	item.Font = Enum.Font.GothamBold
-	item.TextSize = 14
-	item.Text = text
-	roundCorners(item, 9)
-	item.Parent = parent
-	return item
-end
-
-local panel = frame(gui, "Panel", 0, 0, 320, 68, ink)
-panel.AnchorPoint = Vector2.new(1, 0)
-panel.Position = UDim2.new(1, -12, 0, 12)
-roundCorners(panel, 15)
-local scale = Instance.new("UIScale")
-scale.Parent = panel
-local title = label(panel, "Coin puller", 16, 11, 138, 17)
-title.Font = Enum.Font.GothamBold
-local status = label(panel, "Status", 16, 34, 138, 13)
-status.TextColor3 = muted
-local toggle = button(panel, "Toggle", "Start", 158, 13, 66)
-local expand = button(panel, "Settings", "Settings", 232, 13, 76)
-local bagRow = frame(panel, "Progress", 16, 65, 288, 30, ink)
-local bagName = label(bagRow, "Bag", 0, 0, 100, 13)
-bagName.TextColor3 = muted
-local bar = frame(bagRow, "Bar", 104, 8, 102, 6, surface)
-local fill = frame(bar, "Fill", 0, 0, 0, 6, gold)
-roundCorners(bar, 3)
-roundCorners(fill, 3)
-local count = label(bagRow, "Count", 210, 0, 78, 13)
-count.TextXAlignment = Enum.TextXAlignment.Right
-
-local settings = frame(panel, "Options", 0, 68, 320, 220, ink)
-settings.BackgroundTransparency = 1
-frame(settings, "Divider", 16, 0, 288, 1, surface)
-
-local refreshControls: () -> ()
-local function stepper(name: string, y: number, change: (number) -> ())
-	label(settings, name, 16, y + 10, 148, 14)
-	local less = button(settings, name .. "Down", "-", 168, y, 42)
-	local more = button(settings, name .. "Up", "+", 266, y, 42)
-	less.TextSize, more.TextSize = 21, 21
-	local value = label(settings, name .. "Value", 210, y + 10, 56, 15)
-	value.TextSize = 13
-	value.TextXAlignment = Enum.TextXAlignment.Center
-	connect(less.Activated, function()
-		change(-1)
-		refreshControls()
-	end)
-	connect(more.Activated, function()
-		change(1)
-		refreshControls()
-	end)
-	return function(text: string, atMin: boolean, atMax: boolean)
-		value.Text = text
-		less.Interactable, more.Interactable = not atMin, not atMax
-		less.TextTransparency = if atMin then 0.6 else 0
-		more.TextTransparency = if atMax then 0.6 else 0
+-- Only request earned rewards. Server updates are the source of truth.
+local autoPrestige, autoChristmas = false, false
+local prestigeAfter = 0
+local function checkPrestige(): string
+	local gui = player:FindFirstChildOfClass("PlayerGui")
+	local main = gui and gui:FindFirstChild("MainGUI")
+	local hud = main and main:FindFirstChild("Game")
+	local inventory = remotes and remotes:FindFirstChild("Inventory")
+	local event = inventory and inventory:FindFirstChild("Prestige")
+	if not hud or not event or not event:IsA("RemoteEvent") then
+		return "Prestige unavailable"
 	end
+	for _, name in { "Level", "TabletLevel" } do
+		local level = hud:FindFirstChild(name)
+		local prompt = level and level:FindFirstChild("Prestige")
+		if prompt and prompt:IsA("GuiObject") and prompt.Visible then
+			if os.clock() >= prestigeAfter then
+				prestigeAfter = os.clock() + 60
+				event:FireServer()
+			end
+			return "Prestige requested"
+		end
+	end
+	return "Waiting for eligibility"
 end
 
-local expanded = false
-local function layout()
-	local top = if bagRow.Visible then 100 else 68
-	local height = top + (if expanded then 220 else 0)
-	settings.Position = UDim2.fromOffset(0, top)
-	settings.Visible = expanded
-	expand.Text = if expanded then "Done" else "Settings"
-	panel.Size = UDim2.fromOffset(320, height)
-	local viewport = gui.AbsoluteSize
-	scale.Scale = math.clamp(math.min((viewport.X - 24) / 320, (viewport.Y - 24) / height), 0.5, 1)
+local claimAfter: { [string]: number } = {}
+local function checkChristmas(): string
+	local services = ReplicatedStorage:FindFirstChild("SharedServices")
+	local modules = ReplicatedStorage:FindFirstChild("Modules")
+	local info = services and services:FindFirstChild("EventInfoService")
+	local data = modules and modules:FindFirstChild("ProfileData")
+	if not info or not data or not info:IsA("ModuleScript") or not data:IsA("ModuleScript") then
+		return "Event data unavailable"
+	end
+	local service = require(info):WaitForInitializedAsync()
+	local event = service and service:GetMainEvent()
+	local title = event and event.Title
+	if
+		type(title) ~= "string"
+		or not (string.find(title:lower(), "christmas", 1, true) or string.find(title:lower(), "xmas", 1, true))
+	then
+		return "No Christmas event"
+	end
+	local profile = require(data)[title]
+	local rules = event.EventStartInfo
+	local events = remotes and remotes:FindFirstChild("Events")
+	local actions = events and events:FindFirstChild(title .. "Remotes")
+	if not actions or not rules or type(profile) ~= "table" then
+		return "Waiting for event data"
+	end
+	if not running or not autoChristmas then
+		return "Off"
+	end
+	local pass = rules.BattlePass
+	local tier = tonumber(profile.CurrentTier) or 0
+	local claimed = profile.ClaimedRewards
+	local claim = actions:FindFirstChild("ClaimBattlePassReward")
+	local nextTier: number? = nil
+	local rewardKey: (number | string)? = nil
+	local now = os.clock()
+	if pass and type(pass.Rewards) == "table" and claim and claim:IsA("RemoteEvent") then
+		for key in pass.Rewards do
+			local n = tonumber(key)
+			if not n or n < 1 or n > tier or n >= (tonumber(pass.TotalTiers) or 0) then
+				continue
+			end
+			if type(claimed) == "table" and (claimed[n] or claimed[tostring(n)]) then
+				continue
+			end
+			if now < (claimAfter[title .. "/" .. n] or 0) then
+				continue
+			end
+			if not nextTier or n < nextTier then
+				nextTier, rewardKey = n, key
+			end
+		end
+		if nextTier and rewardKey then
+			claimAfter[title .. "/" .. nextTier] = now + 60
+			claim:FireServer(rewardKey)
+			return `Requested tier {nextTier}`
+		end
+	end
+	local required = rules.Gifting and tonumber(rules.Gifting.RewardRequiredAmount)
+	local given = tonumber(profile.GiftsGiven) or 0
+	local redeemed = tonumber(profile.GiftRewardClaimedAmount) or 0
+	local gift = actions:FindFirstChild("ClaimGiftReward")
+	local giftKey = title .. "/gift/" .. redeemed
+	if
+		required
+		and required > 0
+		and given >= (redeemed + 1) * required
+		and player:GetAttribute("Authenticated") == true
+		and gift
+		and gift:IsA("RemoteEvent")
+		and now >= (claimAfter[giftKey] or 0)
+	then
+		claimAfter[giftKey] = now + 60
+		gift:FireServer()
+		return "Gift reward requested"
+	end
+	return `Checking earned rewards  ·  Tier {tier}`
 end
 
-local showSpeed = stepper("Speed", 12, function(delta)
-	speed = clampSpeed(speed + delta)
-end)
-label(settings, "Avoid rivals", 16, 75, 146, 14)
-local rivals = button(settings, "Rivals", "On", 232, 65, 76)
-local showRadius = stepper("Avoid murderer", 118, function(delta)
-	if radius == 0 then
-		radius = if delta > 0 then 5 else 0
-	elseif radius == 5 and delta < 0 then
-		radius = 0
-	else
-		radius = math.clamp(radius + delta, 5, 10)
+-- Only change collisions during an active glide. Remember each part's own flag.
+local movingRoot: BasePart? = nil
+local original: { [BasePart]: boolean } = {}
+local travelRotation = CFrame.identity
+local below = false
+local function release()
+	local root = movingRoot
+	if root and root.Parent and root.Parent == player.Character and below then
+		root.CFrame = travelRotation + root.Position + Vector3.new(0, 2.5, 0)
+	end
+	for part, flag in original do
+		if part.Parent then
+			part.CanCollide = flag
+		end
+	end
+	table.clear(original)
+	movingRoot, below = nil, false
+end
+
+local function glide(root: BasePart, position: Vector3)
+	if movingRoot ~= root then
+		release()
+		movingRoot = root
+		travelRotation = root.CFrame.Rotation
+		local character = root.Parent
+		if not character then
+			return
+		end
+		for _, part in character:GetChildren() do
+			if part:IsA("BasePart") then
+				original[part] = part.CanCollide
+			end
+		end
+	end
+	below = under
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	local rotation = if below then travelRotation * CFrame.Angles(math.pi / 2, 0, 0) else travelRotation
+	root.CFrame = rotation + position
+end
+connect(RunService.PreSimulation, function()
+	if movingRoot then
+		for part in original do
+			if part.Parent and part.CanCollide then
+				part.CanCollide = false
+			end
+		end
 	end
 end)
-local reset = button(settings, "Defaults", "Reset settings", 12, 166, 152)
-local unload = button(settings, "Unload", "Unload", 172, 166, 136)
-unload.TextColor3 = Color3.fromRGB(255, 174, 166)
 
-refreshControls = function()
-	toggle.Text = if enabled then "Pause" else "Start"
-	toggle.BackgroundColor3 = gold
-	toggle.TextColor3 = ink
-	showSpeed(tostring(speed), speed <= 10, speed >= 40)
-	showRadius(if radius == 0 then "Off" else `{radius} studs`, radius == 0, radius >= 10)
-	rivals.Text = if avoidRivals then "On" else "Off"
-	rivals.TextColor3 = if avoidRivals then gold else light
-end
-
-local displayedVersion = -1
+type Menu = { Destroy: (Menu) -> () }
+local window: Menu? = nil
+local status
+local rewardStatus
+local lastState, lastBag = "", -1
 local function show(state: string)
-	if status.Text ~= state then
-		status.Text = state
-	end
-	if displayedVersion == bagVersion then
+	if not status or (lastState == state and lastBag == bagVersion) then
 		return
 	end
-	displayedVersion = bagVersion
-	local keys = {}
-	for kind in bags do
-		table.insert(keys, kind)
+	lastState, lastBag = state, bagVersion
+	local counts = {}
+	for kind, bag in bags do
+		local value = if bag.max > 0 then `{bag.count}/{bag.max}` else tostring(bag.count)
+		table.insert(counts, `{kind}  {value}`)
 	end
-	table.sort(keys)
-	bagRow.Visible = #keys > 0
-	if bagRow.Visible then
-		local parts = {}
-		local total, capacity = 0, 0
-		for _, kind in keys do
-			local bag = bags[kind]
-			table.insert(parts, if bag.max > 0 then `{bag.count}/{bag.max}` else tostring(bag.count))
-			total += bag.count
-			capacity += bag.max
-		end
-		bagName.Text = if #keys == 1 then "Coin bag" else "Bags"
-		count.Text = table.concat(parts, "  ")
-		bar.Visible = #keys == 1 and capacity > 0
-		fill.Size = UDim2.fromScale(if capacity > 0 then math.clamp(total / capacity, 0, 1) else 0, 1)
-		count.Position = UDim2.fromOffset(if bar.Visible then 210 else 74, 0)
-		count.Size = UDim2.fromOffset(if bar.Visible then 78 else 214, 22)
-	end
-	layout()
+	table.sort(counts)
+	status:SetTitle(state)
+	status:SetDesc(if #counts > 0 then table.concat(counts, "    ·    ") else "Bag updates after your first pickup")
 end
 
 local function stop()
@@ -659,70 +695,204 @@ local function stop()
 		return
 	end
 	running = false
+	release()
 	clearCharacter()
 	for _, connection in connections do
 		connection:Disconnect()
 	end
-	gui:Destroy()
-	shared_.CoinPullerStop = nil
+	if shared_.CoinPullerStop == stop then
+		shared_.CoinPullerStop = nil
+	end
+	if window then
+		window:Destroy()
+	end
 end
+
+local function buildMenu()
+	local url = "https://raw.githubusercontent.com/sxoulz/coin-puller/refs/heads/main/vendor/WindUI.lua"
+	local source = env.game:HttpGet(url, true)
+	local loadUI, reason = loadstring(source, "WindUI")
+	if not loadUI then
+		error(reason)
+	end
+	if not running then
+		return
+	end
+	local wind = loadUI()
+	local theme = table.clone(wind:GetThemes().Dark)
+	theme.Name = "Coin puller"
+	theme.Background = Color3.fromHex("#101318")
+	theme.Accent = Color3.fromHex("#191D25")
+	theme.ElementBackground = Color3.fromHex("#242934")
+	theme.Slider = Color3.fromHex("#FFC767")
+	theme.Toggle = Color3.fromHex("#48CBA0")
+	theme.Primary = theme.Slider
+	theme.Icon = Color3.fromHex("#C2CCDA")
+	wind:AddTheme(theme)
+	local menu = wind:CreateWindow({
+		Title = "Coin puller",
+		Icon = "coins",
+		Theme = theme.Name,
+		Size = UDim2.fromOffset(604, 470),
+		SideBarWidth = 154,
+		ElementsRadius = 12,
+		HideSearchBar = true,
+		ToggleKey = Enum.KeyCode.RightShift,
+		OpenButton = { Title = "Coin puller", Enabled = true, Draggable = true, OnlyMobile = false },
+	})
+	if not running then
+		menu:Destroy()
+		return
+	end
+	window = menu
+	menu:OnDestroy(function()
+		window = nil
+		stop()
+	end)
+	local farm = menu:Tab({ Title = "Farm", Icon = "coins" })
+	local rewards = menu:Tab({ Title = "Rewards", Icon = "gift" })
+	status = farm:Paragraph({ Title = "Ready", Desc = "Waiting for a round" })
+	farm:Toggle({
+		Title = "Collect coins",
+		Value = enabled,
+		Callback = function(value: boolean)
+			enabled = value
+			if not enabled then
+				release()
+			end
+		end,
+	})
+	farm:Slider({
+		Title = "Speed",
+		Desc = "Studs per second",
+		Step = 1,
+		Width = 145,
+		Value = { Min = 10, Max = 40, Default = speed },
+		Callback = function(value: number)
+			speed = clampSpeed(value)
+		end,
+	})
+	farm:Toggle({
+		Title = "Avoid rivals",
+		Desc = "Switch if another player is likely to win the race.",
+		Value = avoidRivals,
+		Callback = function(value: boolean)
+			avoidRivals = value
+		end,
+	})
+	farm:Toggle({
+		Title = "Under the floor",
+		Desc = "Glide 2.5 studs below the coins.",
+		Value = under,
+		Callback = function(value: boolean)
+			if value ~= under then
+				release()
+			end
+			under = value
+		end,
+	})
+	local buffer = if radius == 0 then 8 else radius
+	farm:Toggle({
+		Title = "Avoid murderer",
+		Desc = "Skip routes that get too close.",
+		Value = radius > 0,
+		Callback = function(value: boolean)
+			radius = if value then buffer else 0
+		end,
+	})
+	farm:Slider({
+		Title = "Distance",
+		Desc = "Studs from the murderer",
+		Step = 1,
+		Width = 130,
+		Value = { Min = 5, Max = 10, Default = buffer },
+		Callback = function(value: number)
+			buffer = value
+			if radius > 0 then
+				radius = buffer
+			end
+		end,
+	})
+	rewardStatus = rewards:Paragraph({ Title = "Rewards", Desc = "Prestige off   ·   Christmas off" })
+	rewards:Toggle({
+		Title = "Auto prestige",
+		Value = false,
+		Desc = "Prestige when the game offers it. This resets your level.",
+		Callback = function(value: boolean)
+			autoPrestige = value
+		end,
+	})
+	rewards:Toggle({
+		Title = "Christmas rewards",
+		Value = false,
+		Desc = "Claim earned pass tiers and gifting rewards. No purchases.",
+		Callback = function(value: boolean)
+			autoChristmas = value
+		end,
+	})
+	menu:SelectTab(1)
+end
+
 shared_.CoinPullerStop = stop
-connect(gui.Destroying, stop)
-connect(gui:GetPropertyChangedSignal("AbsoluteSize"), layout)
-connect(toggle.Activated, function()
-	enabled = not enabled
-	refreshControls()
+local loaded, failure = pcall(function()
+	buildMenu()
+	return true
 end)
-connect(expand.Activated, function()
-	expanded = not expanded
-	layout()
-end)
-connect(rivals.Activated, function()
-	avoidRivals = not avoidRivals
-	refreshControls()
-end)
-connect(reset.Activated, function()
-	speed, avoidRivals, radius = 22, true, 8
-	refreshControls()
-end)
-connect(unload.Activated, stop)
-gui.Parent = if env.gethui then env.gethui() else player:WaitForChild("PlayerGui")
-refreshControls()
-show(if enabled then "Waiting for round" else "Paused")
-
-local function place(root: BasePart, position: Vector3)
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-	root.CFrame = root.CFrame.Rotation + position
+if not loaded then
+	stop()
+	warn("Coin puller menu failed", failure)
+	notify("Could not load WindUI. Check the console for details.")
+	return
+end
+if not running then
+	return
 end
 
--- Integrate travel from the intended position. Physics may push the root
--- back to the same edge every frame. Verify progress against the real root.
+task.spawn(function()
+	local previous = ""
+	while running do
+		local prestige = if autoPrestige then checkPrestige() else "Prestige off"
+		local christmas = "Christmas off"
+		if autoChristmas then
+			local ok, result = pcall(checkChristmas)
+			christmas = if ok then result else "Event data unavailable"
+			if not ok and not string.find(previous, christmas, 1, true) then
+				warn("Coin puller event", result)
+			end
+		end
+		local summary = prestige .. "   ·   " .. christmas
+		if running and summary ~= previous then
+			rewardStatus:SetDesc(summary)
+			previous = summary
+		end
+		task.wait(2)
+	end
+end)
+
+-- Integrate from the last intended step rather than the position after a physics correction.
 local target: BasePart? = nil
-local movingRoot: BasePart? = nil
 local intended = Vector3.zero
 local bestDistance, lastProgress, nextPlan = math.huge, 0, 0
 local touchingSince: number? = nil
 local idle = "Waiting for coins"
 local movingRound = -1
-
-local function release()
-	target, movingRoot, touchingSince = nil, nil, nil
+local function resetRoute()
+	release()
+	target, touchingSince = nil, nil
 	nextPlan = 0
 end
 
 local function update(step: number)
 	local root = rootOf(player)
 	if not enabled or not roundOn or died or not root or not inRound(player) then
-		release()
+		resetRoute()
 		show(if not enabled then "Paused" elseif died then "Out this round" else "Waiting for round")
 		return
 	end
-
 	local now = os.clock()
-	if movingRoot ~= root or roundId ~= movingRound then
-		release()
-		movingRoot, movingRound = root, roundId
+	if (target and movingRoot ~= root) or roundId ~= movingRound then
+		resetRoute()
+		movingRound = roundId
 	end
 	if target and not available(target) then
 		target = nil
@@ -739,37 +909,39 @@ local function update(step: number)
 	end
 	local coin = target
 	if not coin then
+		if movingRoot then
+			release()
+		end
 		show(idle)
 		return
 	end
 
-	local remaining = (root.Position - coin.Position).Magnitude
+	local goal = if under then coin.Position - Vector3.new(0, 2.5, 0) else coin.Position
+	local remaining = (root.Position - goal).Magnitude
 	if remaining < bestDistance - 0.4 then
 		lastProgress, bestDistance = now, remaining
 	end
-	if now - lastProgress > 0.8 or (touchingSince and now - touchingSince > TOUCH_TIME) then
+	if
+		now - lastProgress > 0.8
+		or (touchingSince and now - touchingSince > TOUCH_TIME)
+		or (intended - root.Position).Magnitude > 8
+	then
 		skipUntil[coin] = now + SKIP_TIME
-		release()
+		resetRoute()
 		show("Switching coins")
 		return
 	end
 
 	show("Collecting")
-	local offset = coin.Position - intended
+	local offset = goal - intended
 	local reach = speed * math.min(step, 0.1)
 	if offset.Magnitude > reach then
 		intended += offset.Unit * reach
 	else
-		intended = coin.Position
+		intended = goal
 	end
-	-- Stop advancing if the character is pinned or moved away from the route.
-	if (intended - root.Position).Magnitude > 8 then
-		skipUntil[coin] = now + SKIP_TIME
-		release()
-		return
-	end
-	place(root, intended)
-	if intended == coin.Position and remaining <= 3 + reach then
+	glide(root, intended)
+	if intended == goal then
 		touchingSince = touchingSince or now
 		touch(root, coin, 0)
 		touch(root, coin, 1)
