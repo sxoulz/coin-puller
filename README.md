@@ -72,7 +72,7 @@ getgenv().CoinPullerConfig = {
 
 ## Tests
 
-Run `lune run tests/christmas.luau` for pass purchases and `lune run tests/session.luau` for session logs.
+Run `lune run tests/start.luau` for the round start, `lune run tests/christmas.luau` for pass purchases and `lune run tests/session.luau` for session logs.
 
 ## Planner comparison
 

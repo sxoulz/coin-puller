@@ -850,10 +850,19 @@ for _, item in workspace:GetDescendants() do
 end
 
 -- Round state
-local function setRoles(data: any)
-	if type(data) == "table" then
-		roles = data
+-- ROUND START BEGIN
+-- Ignore empty or unrelated tables, so they can't erase the roles we already have.
+local function setRoles(data: any): boolean
+	if type(data) ~= "table" then
+		return false
 	end
+	for _, entry in data do
+		if type(entry) == "table" and entry.Role ~= nil then
+			roles = data
+			return true
+		end
+	end
+	return false
 end
 local function clearRound()
 	if roundOn then
@@ -929,16 +938,38 @@ local function refreshRoles()
 		end
 	end
 end
+-- Movement needs to know we're in the round. Ask right away and keep asking
+-- instead of leaving it to the slow refresh below.
+local function confirmRoles()
+	local current, deadline = roundId, os.clock() + 8
+	while running and roundOn and roundId == current and not inRound(player) and os.clock() < deadline do
+		refreshRoles()
+		if not inRound(player) then
+			task.wait(0.2)
+		end
+	end
+	if running and roundOn and roundId == current then
+		log.emit("roles_ready", { playing = inRound(player) })
+	end
+end
+local function beginRound(source: string, ...: any)
+	if source == "RoundStart" or not roundOn then
+		newRound(source)
+	end
+	for index = 1, select("#", ...) do
+		if setRoles((select(index, ...))) then
+			break
+		end
+	end
+	task.spawn(confirmRoles)
+end
+-- ROUND START END
 onRemote("PlayerDataChanged", setRoles)
-onRemote("RoundStart", function(_, data)
-	newRound("RoundStart")
-	setRoles(data)
+onRemote("RoundStart", function(...)
+	beginRound("RoundStart", ...)
 end)
 onRemote("CoinsStarted", function()
-	if not roundOn then
-		newRound("CoinsStarted")
-	end
-	refreshRoles()
+	beginRound("CoinsStarted")
 end)
 onRemote("CoinCollected", function(kind, count, max)
 	if not roundOn then
@@ -2003,6 +2034,7 @@ local touchingSince: number? = nil
 local nextTouch = 0
 local idle = "Waiting for coins"
 local movingRound = -1
+local movedRound = -1
 local function resetRoute()
 	if movingRoot then
 		release()
@@ -2145,6 +2177,10 @@ local function update(step: number)
 		intended = goal
 	end
 	glide(root, intended)
+	if movedRound ~= roundId then
+		movedRound = roundId
+		log.emit("first_move", {})
+	end
 	if intended == goal and now >= nextTouch then
 		nextTouch = now + 0.04
 		if not touchingSince then
