@@ -526,7 +526,7 @@ type Result = {
 	version: string,
 	early: boolean?,
 }
-local VERSION = "24 Dec e"
+local VERSION = "24 Dec f"
 local MAX_RESULTS = 500
 local historyFile = `CoinPuller-history-{player.UserId}.json`
 local history: { Result } = {}
@@ -1290,6 +1290,71 @@ for _, item in workspace:GetDescendants() do
 	end
 end
 
+-- SERVER TROUBLE START
+-- Only the managed launcher can request a server change. Count played rounds,
+-- not character resets or repeated round-end events.
+local trouble = {}
+do
+	local activeRound, playedAt, lastAlive = -1, 0, 0
+	local earlyDeaths, counted, flung = 0, false, false
+	local callback = config.OnServerTrouble
+
+	local function signal(reason: string)
+		log.emit("server_trouble", { reason = reason, earlyDeaths = earlyDeaths })
+		if type(callback) == "function" then
+			task.defer(callback, reason)
+		end
+	end
+
+	function trouble.play(now: number, root: BasePart, expected: Vector3?)
+		if activeRound ~= roundId then
+			if not counted then
+				earlyDeaths = 0
+			end
+			activeRound, playedAt, counted, flung = roundId, now, false, false
+		end
+		lastAlive = now
+		if not expected or flung or now - playedAt < 2 then
+			return
+		end
+		-- A correction can move the root without imparting velocity. Require
+		-- momentum in the direction of the displacement, and exclude free fall.
+		local velocity = root.AssemblyLinearVelocity
+		local speedNow = velocity.Magnitude
+		if speedNow < 150 or speedNow ~= speedNow or speedNow == math.huge or velocity.Y < -0.85 * speedNow then
+			return
+		end
+		local jump = root.Position - expected
+		if jump:Dot(velocity) < 4 * speedNow and root.AssemblyAngularVelocity.Magnitude < 40 then
+			return
+		end
+		flung = true
+		log.emit("fling", { speed = speedNow, displacement = jump.Magnitude })
+		signal("fling")
+	end
+
+	function trouble.death(now: number)
+		if activeRound ~= roundId or counted or now - lastAlive > 2 or now - playedAt > 30 then
+			return
+		end
+		local current = roundId
+		-- Round cleanup can also kill the character. Wait for the end events.
+		task.delay(3, function()
+			if not running or not enabled or not roundOn or roundId ~= current or counted then
+				return
+			end
+			counted = true
+			earlyDeaths += 1
+			log.emit("early_death", { streak = earlyDeaths, seconds = now - playedAt })
+			if earlyDeaths >= 3 then
+				signal("early_deaths")
+				earlyDeaths = 0
+			end
+		end)
+	end
+end
+-- SERVER TROUBLE END
+
 -- Round state
 -- ROUND START BEGIN
 -- Ignore empty or unrelated tables, so they can't erase the roles we already have.
@@ -1356,6 +1421,9 @@ local function watchCharacter(character: Model)
 	local humanoid = character:WaitForChild("Humanoid", 10)
 	if running and character == player.Character and humanoid and humanoid:IsA("Humanoid") then
 		deathConnection = humanoid.Died:Connect(function()
+			if running and roundOn and enabled and not died and character == player.Character then
+				trouble.death(os.clock())
+			end
 			died = roundOn
 		end)
 	end
@@ -2761,6 +2829,7 @@ local function update(step: number)
 		return
 	end
 	local now = os.clock()
+	trouble.play(now, root, if movingRoot == root and movingRound == roundId then lastStep else nil)
 	if (target and movingRoot ~= root) or roundId ~= movingRound then
 		resetRoute()
 		movingRound = roundId

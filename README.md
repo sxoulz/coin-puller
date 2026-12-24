@@ -81,9 +81,11 @@ getgenv().CoinPullerConfig = {
 
 Off unless you set it up. With a `CoinPuller-dashboard.json` file containing `url` and `key` in your executor's workspace, the script sends its status, finished rounds, tier purchases and disconnects to that address. It never sends your name, user ID or server. Accounts are only numbered. If the address can't be reached, collecting carries on and rounds are sent later.
 
+A launcher can supply `CoinPullerConfig.OnServerTrouble`. It receives `fling` for a strong velocity spike with matching movement or spin, or `early_deaths` after three consecutive played rounds with deaths in the first 30 seconds. The script skips round cleanup and logs the evidence locally. The launcher decides whether to rejoin.
+
 ## Tests
 
-Run `lune run tests/start.luau` for the round start, `lune run tests/safety.luau` for murderer checks and saved history, `lune run tests/christmas.luau` for pass purchases and `lune run tests/session.luau` for session logs.
+Run `lune run tests/trouble.luau` for fling and early death checks, `lune run tests/start.luau` for the round start, `lune run tests/safety.luau` for murderer checks and saved history, `lune run tests/christmas.luau` for pass purchases and `lune run tests/session.luau` for session logs.
 
 ## Planner comparison
 
