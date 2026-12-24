@@ -257,20 +257,97 @@ if type(touch) ~= "function" then
 	return
 end
 
+-- Explicit loader options override saved preferences for this player.
+local http = game:GetService("HttpService")
+local prefsFile = `CoinPuller-{player.UserId}.json`
+local diskEnabled = type(env.readfile) == "function" and type(env.writefile) == "function"
+local function readPrefs(): { [string]: unknown }
+	local memory = shared_.CoinPullerPreferences
+	if type(memory) == "table" and memory.user == player.UserId then
+		return memory
+	end
+	if not diskEnabled then
+		return {}
+	end
+	local ok, data = pcall(function(): { [string]: unknown }
+		if type(env.isfile) == "function" and not env.isfile(prefsFile) then
+			return {}
+		end
+		return http:JSONDecode(env.readfile(prefsFile))
+	end)
+	if ok and type(data) == "table" and data.user == player.UserId then
+		return data
+	end
+	return {}
+end
+
+local prefs = readPrefs()
 local config = if type(shared_.CoinPullerConfig) == "table" then shared_.CoinPullerConfig else {}
+local function flag(key: string, default: boolean): boolean
+	local explicit = config[key]
+	if type(explicit) == "boolean" then
+		return explicit
+	end
+	local saved = prefs[key]
+	return if type(saved) == "boolean" then saved else default
+end
+local function numberOption(key: string, default: number): number
+	local value = tonumber(config[key]) or tonumber(prefs[key]) or default
+	return if value == value and math.abs(value) < math.huge then value else default
+end
 local function clampSpeed(value: number): number
 	return if value ~= value then 22 else math.clamp(math.round(value), 10, 40)
 end
-local speed = clampSpeed(tonumber(config.Speed) or 22)
-local avoidRivals = config.AvoidRivals ~= false
-local under = config.Under == true
-local configuredRadius = tonumber(config.MurdererDistance) or 8
-if configuredRadius ~= configuredRadius then
-	configuredRadius = 8
-end
+local speed = clampSpeed(numberOption("Speed", 22))
+local avoidRivals = flag("AvoidRivals", true)
+local under = flag("Under", false)
+local configuredRadius = numberOption("MurdererDistance", 8)
 local radius = if configuredRadius == 0 then 0 else math.clamp(math.round(configuredRadius), 5, 10)
+local autoPrestige, autoChristmas = flag("AutoPrestige", false), flag("AutoChristmas", false)
+local running, enabled = true, flag("AutoStart", true)
+local barX = math.clamp(numberOption("BarX", 0.5), 0, 1)
+local barY = math.clamp(numberOption("BarY", 0), 0, 1)
+local pendingSave = false
+local function flushPrefs()
+	if not pendingSave then
+		return
+	end
+	pendingSave = false
+	if not diskEnabled then
+		return
+	end
+	local ok, reason = pcall(function()
+		env.writefile(prefsFile, http:JSONEncode(shared_.CoinPullerPreferences))
+	end)
+	if not ok then
+		diskEnabled = false
+		warn("Coin puller preferences", reason)
+		notify("Could only save settings for this session.")
+	end
+end
 
-local running, enabled = true, config.AutoStart ~= false
+local function savePrefs()
+	if not running then
+		return
+	end
+	shared_.CoinPullerPreferences = {
+		user = player.UserId,
+		Speed = speed,
+		AutoStart = enabled,
+		AvoidRivals = avoidRivals,
+		Under = under,
+		MurdererDistance = radius,
+		AutoPrestige = autoPrestige,
+		AutoChristmas = autoChristmas,
+		BarX = barX,
+		BarY = barY,
+	}
+	if not pendingSave and diskEnabled then
+		pendingSave = true
+		task.delay(0.35, flushPrefs)
+	end
+end
+
 local connections: { RBXScriptConnection } = {}
 local coins: { [BasePart]: true } = {}
 local skipUntil: { [BasePart]: number } = {}
@@ -371,6 +448,30 @@ for _, item in workspace:GetDescendants() do
 	end
 end
 
+-- Round counters use reported bag changes, never local touch attempts.
+local function newStats()
+	return { coins = 0, seconds = 0, losses = 0 }
+end
+local stats = newStats()
+local previousRound: typeof(stats)? = nil
+local function rate(round: typeof(stats)): string
+	if round.seconds < 1 then
+		return "–"
+	end
+	return string.format("%.1f", 60 * round.coins / round.seconds)
+end
+local function summary(round: typeof(stats)): string
+	local elapsed = math.floor(round.seconds)
+	return string.format(
+		"%d coins in %d:%02d   ·   %s/min   ·   %d est. losses",
+		round.coins,
+		math.floor(elapsed / 60),
+		elapsed % 60,
+		rate(round),
+		round.losses
+	)
+end
+
 -- Round state
 local function setRoles(data: any)
 	if type(data) == "table" then
@@ -378,6 +479,10 @@ local function setRoles(data: any)
 	end
 end
 local function clearRound()
+	if stats.seconds > 0 or stats.coins > 0 then
+		previousRound = stats
+	end
+	stats = newStats()
 	roundId += 1
 	bagVersion += 1
 	table.clear(skipUntil)
@@ -449,12 +554,27 @@ onRemote("RoundStart", function(_, data)
 	setRoles(data)
 end)
 onRemote("CoinsStarted", function()
-	newRound()
+	if not roundOn then
+		newRound()
+	end
 	refreshRoles()
 end)
 onRemote("CoinCollected", function(kind, count, max)
+	if not roundOn then
+		return
+	end
+	local key, amount = tostring(kind), tonumber(count)
+	if not amount or amount < 0 or amount ~= amount or amount == math.huge then
+		return
+	end
+	local previous = bags[key]
+	-- Loading mid-round must not credit the entire pre-existing bag.
+	local gain = if previous then amount - previous.count else math.min(1, amount)
+	if enabled and not died and inRound(player) and gain > 0 then
+		stats.coins += gain
+	end
 	bagVersion += 1
-	bags[tostring(kind)] = { count = tonumber(count) or 0, max = tonumber(max) or 0 }
+	bags[key] = { count = amount, max = tonumber(max) or 0 }
 end)
 for _, name in { "VictoryScreen", "GameOver", "RoundEndFade", "LoadingMap" } do
 	onRemote(name, endRound)
@@ -581,7 +701,6 @@ local function plan(root: BasePart, current: BasePart?): (BasePart?, string)
 end
 
 -- Only request earned rewards. Server updates are the source of truth.
-local autoPrestige, autoChristmas = false, false
 local prestigeAfter = 0
 local function checkPrestige(): string
 	local gui = player:FindFirstChildOfClass("PlayerGui")
@@ -689,10 +808,62 @@ local movingRoot: BasePart? = nil
 local original: { [BasePart]: boolean } = {}
 local travelRotation = CFrame.identity
 local below = false
+-- Keep one known clear stop for the current character. Never move a new
+-- character, or return to an old position after a server teleport.
+local lastClear: Vector3? = nil
+local lastStep: Vector3? = nil
+local nextClearCheck = 0
+local bounds = OverlapParams.new()
+bounds.MaxParts = 1
+bounds.RespectCanCollide = true
+local bodySize = Vector3.new(2.4, 5, 2.4)
+local bodyOffset = Vector3.zero
+local function clearAt(position: Vector3): boolean
+	local box = travelRotation + position + bodyOffset
+	return #workspace:GetPartBoundsInBox(box, bodySize, bounds) == 0
+end
+
+local function exitPosition(position: Vector3): Vector3?
+	if clearAt(position) then
+		return position
+	end
+	-- A coin often sits near the floor, below standing root height.
+	for _, lift in { 1, 2, 3 } do
+		local candidate = position + Vector3.new(0, lift, 0)
+		if clearAt(candidate) then
+			return candidate
+		end
+	end
+	if lastClear and clearAt(lastClear) then
+		return lastClear
+	end
+	for _, distance in { 3, 6, 9 } do
+		for _, direction in { Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis, Vector3.yAxis } do
+			local candidate = position + direction * distance
+			if clearAt(candidate) then
+				return candidate
+			end
+		end
+	end
+	return nil
+end
+
 local function release()
 	local root = movingRoot
-	if root and root.Parent and root.Parent == player.Character and below then
-		root.CFrame = travelRotation + root.Position + Vector3.new(0, 2.5, 0)
+	if
+		root
+		and root.Parent
+		and root.Parent == player.Character
+		and lastStep
+		and (root.Position - lastStep).Magnitude <= 8
+	then
+		local position = if below then root.Position + Vector3.new(0, 2.5, 0) else root.Position
+		local exit = exitPosition(position)
+		if exit then
+			root.CFrame = travelRotation + exit
+		else
+			warn("Coin puller could not find clear space nearby")
+		end
 	end
 	for part, flag in original do
 		if part.Parent then
@@ -700,9 +871,9 @@ local function release()
 		end
 	end
 	table.clear(original)
-	movingRoot, below = nil, false
+	bounds.ExcludeInstances = {}
+	movingRoot, below, lastClear, lastStep = nil, false, nil, nil
 end
-
 local function glide(root: BasePart, position: Vector3)
 	if movingRoot ~= root then
 		release()
@@ -712,6 +883,18 @@ local function glide(root: BasePart, position: Vector3)
 		if not character then
 			return
 		end
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		local feet = root.Size.Y / 2 + (if humanoid and humanoid.HipHeight > 0 then humanoid.HipHeight else 2)
+		local head = root.Size.Y / 2 + 1.5
+		local width = math.max(2.4, root.Size.X + 0.4)
+		bodySize = Vector3.new(width, feet + head - 0.15, width)
+		bodyOffset = Vector3.new(0, (head - feet + 0.15) / 2, 0)
+		bounds.ExcludeInstances = { character }
+		bounds.CollisionGroup = root.CollisionGroup
+		if clearAt(root.Position) then
+			lastClear = root.Position
+		end
+		nextClearCheck = os.clock() + 0.15
 		for _, part in character:GetChildren() do
 			if part:IsA("BasePart") then
 				original[part] = part.CanCollide
@@ -719,6 +902,14 @@ local function glide(root: BasePart, position: Vector3)
 		end
 	end
 	below = under
+	lastStep = position
+	if os.clock() >= nextClearCheck then
+		nextClearCheck = os.clock() + 0.15
+		local upright = if below then position + Vector3.new(0, 2.5, 0) else position
+		if clearAt(upright) then
+			lastClear = upright
+		end
+	end
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.AssemblyAngularVelocity = Vector3.zero
 	local rotation = if below then travelRotation * CFrame.Angles(math.pi / 2, 0, 0) else travelRotation
@@ -734,36 +925,222 @@ connect(RunService.PreSimulation, function()
 	end
 end)
 
-type Menu = { Destroy: (Menu) -> () }
-local window: Menu? = nil
-local status
-local rewardStatus
-local lastState, lastBag = "", -1
-local function show(state: string)
-	if not status or (lastState == state and lastBag == bagVersion) then
+-- The compact bar works without any menu download.
+local input = game:GetService("UserInputService")
+local gui = Instance.new("ScreenGui")
+gui.Name = "CoinPuller"
+gui.DisplayOrder = 20
+gui.ResetOnSpawn = false
+local ink = Color3.fromHex("#141820")
+local white = Color3.fromHex("#F7F9FC")
+local muted = Color3.fromHex("#BFC8D6")
+local accent = Color3.fromHex("#FFCB70")
+local green = Color3.fromHex("#58DCAD")
+local track = Color3.fromHex("#323A47")
+
+local function rounded(object: GuiObject, radius: number)
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, radius)
+	corner.Parent = object
+end
+local function rect(parent: Instance, name: string, x: number, y: number, w: number, h: number, color: Color3)
+	local item = Instance.new("Frame")
+	item.Name = name
+	item.BorderSizePixel = 0
+	item.BackgroundColor3 = color
+	item.Position = UDim2.fromOffset(x, y)
+	item.Size = UDim2.fromOffset(w, h)
+	item.Parent = parent
+	return item
+end
+
+local width, height = 382, 64
+local bar = rect(gui, "Bar", 0, 0, width, height, ink)
+bar.Active = true
+rounded(bar, 15)
+local scale = Instance.new("UIScale")
+scale.Parent = bar
+local function label(name: string, x: number, y: number, w: number, size: number, center: boolean)
+	local item = Instance.new("TextLabel")
+	item.Name = name
+	item.BackgroundTransparency = 1
+	item.Position = UDim2.fromOffset(x, y)
+	item.Size = UDim2.fromOffset(w, 20)
+	item.Font = if size >= 14 then Enum.Font.GothamBold else Enum.Font.GothamMedium
+	item.TextSize = size
+	item.TextColor3 = if size >= 14 then white else muted
+	item.TextXAlignment = if center then Enum.TextXAlignment.Center else Enum.TextXAlignment.Left
+	item.Text = ""
+	item.TextTruncate = Enum.TextTruncate.AtEnd
+	item.Parent = bar
+	return item
+end
+local function button(name: string, x: number, w: number)
+	local item = Instance.new("TextButton")
+	item.Name = name
+	item.Position = UDim2.fromOffset(x, 11)
+	item.Size = UDim2.fromOffset(w, 42)
+	item.BackgroundColor3 = track
+	item.TextColor3 = white
+	item.Text = name
+	item.Font = Enum.Font.GothamBold
+	item.TextSize = 14
+	rounded(item, 10)
+	item.Parent = bar
+	return item
+end
+
+local dot = rect(bar, "Indicator", 15, 17, 8, 8, green)
+rounded(dot, 4)
+local stateText = label("Status", 29, 11, 134, 14, false)
+local progress = rect(bar, "Bag", 15, 39, 82, 6, track)
+rounded(progress, 3)
+local fill = rect(progress, "Fill", 0, 0, 0, 6, accent)
+rounded(fill, 3)
+local bagText = label("Count", 104, 32, 60, 12, false)
+local cpmText = label("Rate", 159, 11, 70, 18, true)
+label("Unit", 159, 32, 70, 12, true).Text = "coins/min"
+local pause = button("Pause", 236, 68)
+pause.TextColor3, pause.BackgroundColor3 = ink, accent
+local open = button("Menu", 311, 60)
+gui.Parent = if env.gethui then env.gethui() else player:WaitForChild("PlayerGui")
+
+-- Store the fraction of the available space so rotation and resizing keep it on screen.
+local room = Vector2.zero
+local function layout()
+	local size = gui.AbsoluteSize
+	scale.Scale = math.clamp((size.X - 12) / width, 0.1, 1)
+	room = Vector2.new(math.max(0, size.X - width * scale.Scale - 12), math.max(0, size.Y - height * scale.Scale - 16))
+	bar.Position = UDim2.fromOffset(6 + barX * room.X, 8 + barY * room.Y)
+end
+layout()
+connect(gui:GetPropertyChangedSignal("AbsoluteSize"), layout)
+local drag: InputObject? = nil
+local startPointer, startFraction = Vector2.zero, Vector2.zero
+connect(bar.InputBegan, function(event: InputObject)
+	if
+		drag
+		or (event.UserInputType ~= Enum.UserInputType.MouseButton1 and event.UserInputType ~= Enum.UserInputType.Touch)
+	then
 		return
 	end
-	lastState, lastBag = state, bagVersion
-	local counts = {}
-	for kind, bag in bags do
-		local value = if bag.max > 0 then `{bag.count}/{bag.max}` else tostring(bag.count)
-		table.insert(counts, `{kind}  {value}`)
+	local pointer = Vector2.new(event.Position.X, event.Position.Y)
+	for _, control in { pause, open } do
+		local delta = pointer - control.AbsolutePosition
+		if
+			delta.X >= 0
+			and delta.Y >= 0
+			and delta.X <= control.AbsoluteSize.X
+			and delta.Y <= control.AbsoluteSize.Y
+		then
+			return
+		end
 	end
-	table.sort(counts)
-	status:SetTitle(state)
-	status:SetDesc(if #counts > 0 then table.concat(counts, "    ·    ") else "Bag updates after your first pickup")
+	drag, startPointer, startFraction = event, pointer, Vector2.new(barX, barY)
+end)
+connect(input.InputChanged, function(event: InputObject)
+	if
+		not drag
+		or (
+			event ~= drag
+			and not (
+				drag.UserInputType == Enum.UserInputType.MouseButton1
+				and event.UserInputType == Enum.UserInputType.MouseMovement
+			)
+		)
+	then
+		return
+	end
+	local delta = Vector2.new(event.Position.X, event.Position.Y) - startPointer
+	if room.X > 0 then
+		barX = math.clamp(startFraction.X + delta.X / room.X, 0, 1)
+	end
+	if room.Y > 0 then
+		barY = math.clamp(startFraction.Y + delta.Y / room.Y, 0, 1)
+	end
+	layout()
+end)
+connect(input.InputEnded, function(event: InputObject)
+	if
+		event == drag
+		or (
+			drag
+			and drag.UserInputType == Enum.UserInputType.MouseButton1
+			and event.UserInputType == Enum.UserInputType.MouseButton1
+		)
+	then
+		drag = nil
+		if barX ~= startFraction.X or barY ~= startFraction.Y then
+			savePrefs()
+		end
+	end
+end)
+
+type Menu = { Destroy: (Menu) -> (), Toggle: (Menu) -> () }
+local window: Menu? = nil
+type Paragraph = { SetDesc: (Paragraph, string) -> (), SetTitle: (Paragraph, string) -> () }
+type Switch = { Set: (Switch, boolean, boolean) -> () }
+local status: Paragraph? = nil
+local rewardStatus: Paragraph? = nil
+local farmToggle: Switch? = nil
+local rewardSummary = ""
+local lastState, lastBag, lastSecond = "", -1, -1
+local function show(state: string)
+	local second = math.floor(stats.seconds)
+	if lastState == state and lastBag == bagVersion and lastSecond == second then
+		return
+	end
+	lastState, lastBag, lastSecond = state, bagVersion, second
+	stateText.Text = if state == "Waiting for round" then "Between rounds" else state
+	dot.BackgroundColor3 = if state == "Collecting" then green elseif enabled then accent else muted
+	local count, capacity = 0, 0
+	for _, bag in bags do
+		count += bag.count
+		capacity += bag.max
+	end
+	local fraction = if capacity > 0 then math.clamp(count / capacity, 0, 1) else 0
+	fill.Visible = fraction > 0
+	fill.Size = UDim2.fromScale(fraction, 1)
+	bagText.Text = if capacity > 0 then `{count}/{capacity}` elseif count > 0 then tostring(count) else "Bag"
+	local result = if roundOn then stats else previousRound
+	cpmText.Text = if result then rate(result) else "–"
+	if status then
+		status:SetTitle(if roundOn then "This round" elseif result then "Last round" else "Round stats")
+		status:SetDesc(if result then summary(result) else "Stats appear when the round starts.")
+	end
 end
+
+local function setEnabled(value: boolean)
+	if not running or enabled == value then
+		return
+	end
+	enabled = value
+	if not enabled then
+		release()
+	end
+	pause.Text = if enabled then "Pause" else "Start"
+	savePrefs()
+end
+pause.Text = if enabled then "Pause" else "Start"
+connect(pause.Activated, function()
+	setEnabled(not enabled)
+	if farmToggle then
+		farmToggle:Set(enabled, false)
+	end
+end)
 
 local function stop()
 	if not running then
 		return
 	end
 	running = false
+	flushPrefs()
 	release()
 	clearCharacter()
 	for _, connection in connections do
 		connection:Disconnect()
 	end
+	gui:Destroy()
 	if shared_.CoinPullerStop == stop then
 		shared_.CoinPullerStop = nil
 	end
@@ -771,6 +1148,8 @@ local function stop()
 		window:Destroy()
 	end
 end
+shared_.CoinPullerStop = stop
+connect(gui.Destroying, stop)
 
 local function buildMenu()
 	local url = "https://raw.githubusercontent.com/sxoulz/coin-puller/refs/heads/main/vendor/WindUI.lua"
@@ -797,137 +1176,177 @@ local function buildMenu()
 		Title = "Coin puller",
 		Icon = "coins",
 		Theme = theme.Name,
-		Size = UDim2.fromOffset(604, 470),
-		SideBarWidth = 154,
-		ElementsRadius = 12,
+		Size = UDim2.fromOffset(538, 366),
+		MinSize = Vector2.new(506, 334),
+		SideBarWidth = 136,
+		ElementsRadius = 11,
 		HideSearchBar = true,
-		ToggleKey = Enum.KeyCode.RightShift,
-		OpenButton = { Title = "Coin puller", Enabled = true, Draggable = true, OnlyMobile = false },
+		OpenButton = { Enabled = false },
 	})
 	if not running then
 		menu:Destroy()
 		return
 	end
 	window = menu
-	menu:OnDestroy(function()
-		window = nil
-		stop()
-	end)
 	local farm = menu:Tab({ Title = "Farm", Icon = "coins" })
+	local settings = menu:Tab({ Title = "Settings", Icon = "sliders-horizontal" })
 	local rewards = menu:Tab({ Title = "Rewards", Icon = "gift" })
-	status = farm:Paragraph({ Title = "Ready", Desc = "Waiting for a round" })
-	farm:Toggle({
-		Title = "Collect coins",
-		Value = enabled,
-		Callback = function(value: boolean)
-			enabled = value
-			if not enabled then
-				release()
-			end
-		end,
-	})
+	farmToggle = farm:Toggle({ Title = "Collect coins", Value = enabled, Callback = setEnabled })
 	farm:Slider({
 		Title = "Speed",
 		Desc = "Studs per second",
 		Step = 1,
-		Width = 145,
+		Width = 132,
 		Value = { Min = 10, Max = 40, Default = speed },
 		Callback = function(value: number)
 			speed = clampSpeed(value)
+			savePrefs()
 		end,
 	})
-	farm:Toggle({
+	status = farm:Paragraph({ Title = "Round stats", Desc = "Waiting for a round" })
+	if type(env.setclipboard) == "function" then
+		farm:Button({
+			Title = "Copy round stats",
+			Icon = "copy",
+			Callback = function()
+				local result = if roundOn then stats else previousRound
+				if not result then
+					notify("No round recorded yet.")
+					return
+				end
+				local report = summary(result)
+					.. `\nSpeed {speed} | Avoid rivals {avoidRivals} | Under {under} | Murderer distance {radius}`
+				local ok = pcall(env.setclipboard, report)
+				notify(if ok then "Round stats copied." else "Couldn't copy round stats.")
+			end,
+		})
+	end
+	settings:Toggle({
 		Title = "Avoid rivals",
-		Desc = "Switch if another player is likely to win the race.",
+		Desc = "Skip races another player is likely to win.",
 		Value = avoidRivals,
 		Callback = function(value: boolean)
 			avoidRivals = value
+			savePrefs()
 		end,
 	})
-	farm:Toggle({
+	settings:Toggle({
 		Title = "Under the floor",
-		Desc = "Glide 2.5 studs below the coins.",
+		Desc = "Travel 2.5 studs below the coins.",
 		Value = under,
 		Callback = function(value: boolean)
 			if value ~= under then
 				release()
 			end
 			under = value
+			savePrefs()
 		end,
 	})
-	local buffer = if radius == 0 then 8 else radius
-	farm:Toggle({
+	settings:Dropdown({
 		Title = "Avoid murderer",
-		Desc = "Skip routes that get too close.",
-		Value = radius > 0,
-		Callback = function(value: boolean)
-			radius = if value then buffer else 0
+		Desc = "Minimum distance",
+		MenuWidth = 128,
+		Values = { "Off", "5 studs", "6 studs", "7 studs", "8 studs", "9 studs", "10 studs" },
+		Value = if radius == 0 then "Off" else `{radius} studs`,
+		AllowNone = false,
+		Callback = function(value: string)
+			radius = tonumber(string.match(value, "^%d+") or "0") or 0
+			savePrefs()
 		end,
 	})
-	farm:Slider({
-		Title = "Distance",
-		Desc = "Studs from the murderer",
-		Step = 1,
-		Width = 130,
-		Value = { Min = 5, Max = 10, Default = buffer },
-		Callback = function(value: number)
-			buffer = value
-			if radius > 0 then
-				radius = buffer
-			end
-		end,
-	})
-	rewardStatus = rewards:Paragraph({ Title = "Rewards", Desc = "Prestige off   ·   Christmas off" })
+	rewardStatus = rewards:Paragraph({ Title = "Rewards", Desc = rewardSummary })
 	rewards:Toggle({
 		Title = "Auto prestige",
-		Value = false,
-		Desc = "Prestige when the game offers it. This resets your level.",
+		Value = autoPrestige,
+		Desc = "Prestige when eligible. This resets your level.",
 		Callback = function(value: boolean)
 			autoPrestige = value
+			savePrefs()
 		end,
 	})
 	rewards:Toggle({
 		Title = "Christmas rewards",
-		Value = false,
-		Desc = "Claim earned pass tiers and gifting rewards. No purchases.",
+		Value = autoChristmas,
+		Desc = "Claim earned tiers and gifts. No purchases.",
 		Callback = function(value: boolean)
 			autoChristmas = value
+			savePrefs()
 		end,
 	})
 	menu:SelectTab(1)
+	lastSecond = -1
+	menu:OnOpen(function()
+		bar.Visible = false
+	end)
+	menu:OnClose(function()
+		if running then
+			bar.Visible = true
+		end
+	end)
+	menu:OnDestroy(function()
+		if window == menu then
+			window = nil
+			stop()
+		end
+	end)
+	bar.Visible = false
 end
 
-shared_.CoinPullerStop = stop
-local loaded, failure = pcall(function()
-	buildMenu()
-	return true
+local loading = false
+local function toggleMenu()
+	if loading or not running then
+		return
+	end
+	if window then
+		window:Toggle()
+		return
+	end
+	loading = true
+	open.Text = "…"
+	local ok, reason = pcall(function()
+		buildMenu()
+		return true
+	end)
+	loading = false
+	if not running then
+		return
+	end
+	open.Text = if ok then "Menu" else "Retry"
+	if not ok then
+		local partial = window
+		window, status, rewardStatus, farmToggle = nil, nil, nil, nil
+		bar.Visible = true
+		if partial then
+			partial:Destroy()
+		end
+		warn("Coin puller menu", reason)
+		notify("Menu unavailable. The bar still works. Tap Retry to try again.")
+	end
+end
+connect(open.Activated, toggleMenu)
+connect(input.InputBegan, function(event: InputObject, processed: boolean)
+	if not processed and event.KeyCode == Enum.KeyCode.RightShift then
+		toggleMenu()
+	end
 end)
-if not loaded then
-	stop()
-	warn("Coin puller menu failed", failure)
-	notify("Could not load WindUI. Check the console for details.")
-	return
-end
-if not running then
-	return
-end
 
 task.spawn(function()
-	local previous = ""
 	while running do
 		local prestige = if autoPrestige then checkPrestige() else "Prestige off"
 		local christmas = "Christmas off"
 		if autoChristmas then
 			local ok, result = pcall(checkChristmas)
 			christmas = if ok then result else "Event data unavailable"
-			if not ok and not string.find(previous, christmas, 1, true) then
+			if not ok and not string.find(rewardSummary, christmas, 1, true) then
 				warn("Coin puller event", result)
 			end
 		end
 		local summary = prestige .. "   ·   " .. christmas
-		if running and summary ~= previous then
-			rewardStatus:SetDesc(summary)
-			previous = summary
+		if running and summary ~= rewardSummary then
+			if rewardStatus then
+				rewardStatus:SetDesc(summary)
+			end
+			rewardSummary = summary
 		end
 		task.wait(2)
 	end
@@ -950,6 +1369,24 @@ local function resetRoute()
 	nextPlan = 0
 end
 
+-- MM2 does not tell us who got a disappearing coin. Only estimate a loss
+-- when a live rival is at an untouched target and closer than we are.
+local function rivalAtCoin(coin: BasePart, origin: Vector3): boolean
+	if coin:IsDescendantOf(workspace) and coin:GetAttribute("Collected") ~= true then
+		return false
+	end
+	local limit = math.min(5, (origin - coin.Position).Magnitude)
+	for _, other in Players:GetPlayers() do
+		if other ~= player and inRound(other) then
+			local root = rootOf(other)
+			if root and (root.Position - coin.Position).Magnitude < limit then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function update(step: number)
 	local root = rootOf(player)
 	if not enabled or not roundOn or died or not root or not inRound(player) then
@@ -963,6 +1400,9 @@ local function update(step: number)
 		movingRound = roundId
 	end
 	if target and not available(target) then
+		if not touchingSince and not retry[target] and rivalAtCoin(target, pickupOrigin(root)) then
+			stats.losses += 1
+		end
 		target, touchingSince = nil, nil
 		nextPlan = 0
 	end
@@ -992,6 +1432,9 @@ local function update(step: number)
 		intended = root.Position
 		bestDistance, lastProgress, touchingSince, nextTouch = math.huge, now, nil, 0
 		target = choice
+	end
+	if target or idle ~= "Bag full" then
+		stats.seconds += step
 	end
 	local coin = target
 	if not coin then
